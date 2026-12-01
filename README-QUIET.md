@@ -7,10 +7,14 @@
 **这是一个演示版本，编辑内容不会保存。** quiet.md 的官方 WASM 构建是纯内存态，
 关闭或刷新页面后编辑内容丢失。真正的落盘需要额外的原生 sidecar，属于后续阶段。
 
-## 为什么仓库里没有 WASM 产物
+## 仓库里已附带 WASM 产物（附授权提示）
 
-quiet.md 的部分图标是 Nucleo 商业授权，**不在 MIT 范围内**，本项目不再分发这些资产。
-你需要自己构建：
+`resources/quiet-md-web/` 已包含构建好的 quiet.md WASM 产物，开箱可用。
+
+**授权提示**：产物中包含 quiet.md 的部分 Nucleo 商业图标，这些图标**不在 MIT 范围内**。
+下游分发前请自行确认授权覆盖情况，或删除该目录后自行构建。
+
+如需自行构建（例如想替换图标）：
 
 ```bash
 git clone --depth 1 https://github.com/s1dashu/quiet-md /tmp/quiet-md

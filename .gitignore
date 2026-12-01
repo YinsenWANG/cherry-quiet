@@ -108,6 +108,3 @@ YOUR_MEMORY_FILE_PATH
 .omo/
 
 /native/external-app/build/
-
-# quiet.md 的 WASM 产物：含 Nucleo 商业图标，不分发（见 NOTICE.md）
-resources/quiet-md-web/

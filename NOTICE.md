@@ -21,8 +21,10 @@
 quiet.md 的 `assets/icons/` 与部分 `assets/editor-icons/` 来自 **Nucleo**，其商业授权
 **明确排除在 MIT 之外**（详见 quiet.md 的 `THIRD_PARTY.md`）。
 
-**因此本仓库不包含 quiet.md 的 WASM 构建产物**，也不分发这些图标。
-使用者需要自行从 quiet.md 源码构建，并在自己承担相应授权核实的前提下使用。
+**本仓库附带了 quiet.md 的 WASM 构建产物**（`resources/quiet-md-web/`），其中包含这些图标。
+quiet.md 项目方持有的商业授权覆盖其自身项目；**作为下游分发方，你需要自行确认
+自己的使用/分发是否落在授权范围内，或替换掉这些图标**。
+若你不接受该风险，可删除 `resources/quiet-md-web/` 并用 `scripts/quiet-md/build-wasm.sh` 自行构建。
 
 ## 本仓库的改动
 
