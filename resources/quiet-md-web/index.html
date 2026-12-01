@@ -28,8 +28,18 @@
   console.error = (...a) => { window.quietErrors.push(a.map(String).join(" ").slice(0, 600)); err(...a); };
 </script>
 <script type="module">
-  import init from "./quiet_md.js";
-  init().catch(e => { document.getElementById("status").textContent = "This browser could not start the demo (" + e + ")."; console.error(e); });
+  // 动态 import：静态 import 失败时不会进 catch，界面会永远停在 Loading…，
+  // 看不到任何原因。改成动态导入后，加载失败会把错误显示在页面上。
+  (async () => {
+    try {
+      const { default: init } = await import("./quiet_md.js");
+      await init();
+    } catch (e) {
+      const el = document.getElementById("status");
+      if (el) el.textContent = "启动失败：" + (e && e.message ? e.message : e);
+      console.error(e);
+    }
+  })();
 </script>
 </body>
 </html>
