@@ -1,0 +1,656 @@
+import crypto from 'node:crypto'
+import type { FileHandle } from 'node:fs/promises'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+
+import { Document, isMap, isSeq, parseDocument, type YAMLError } from 'yaml'
+
+import { atomicWriteFile } from '@main/utils/file'
+import { ENDPOINT_TYPE, type EndpointType, MODALITY, type Model, MODEL_CAPABILITY } from '@shared/data/types/model'
+import type { Provider } from '@shared/data/types/provider'
+import type { DeepSeekHarnessAgentPreset } from '@shared/types/codeCli'
+import { type AbsoluteFilePath, AbsoluteFilePathSchema } from '@shared/types/file'
+import { formatApiHost, withoutTrailingApiVersion } from '@shared/utils/api'
+import { CLI_CONFIG_FILE_SPECS } from '@shared/utils/cliConfig'
+
+export type DeepSeekHarnessMode = 'direct' | 'gateway'
+export type DeepSeekHarnessProtocol = 'anthropic-messages' | 'openai-responses' | 'openai-completions'
+
+export interface DeepSeekHarnessProjection {
+  route: string
+  credentialRef: string
+  credentialValue: string
+  displayName: string
+  protocol: DeepSeekHarnessProtocol
+  baseUrl: string
+  model: Model
+  modelId: string
+  agentPreset: DeepSeekHarnessAgentPreset
+}
+
+interface FileSnapshot {
+  path: AbsoluteFilePath
+  content?: string
+}
+
+export interface DeepSeekHarnessConfigReceipt {
+  credentials: FileSnapshot & { written: string }
+  settings: FileSnapshot & { written: string }
+  profile: FileSnapshot & { written: string }
+  headless: FileSnapshot & { written: string }
+  acp: FileSnapshot & { written: string }
+}
+
+interface HeldLock {
+  path: string
+  handle: FileHandle
+}
+
+interface LockOwner {
+  version: 1
+  pid: number
+  token: string
+}
+
+const SETTINGS_FILE = CLI_CONFIG_FILE_SPECS['dsh-settings'].path
+const CREDENTIALS_FILE = CLI_CONFIG_FILE_SPECS['dsh-credentials'].path
+const PROFILE_FILE = CLI_CONFIG_FILE_SPECS['dsh-profile'].path
+const FILE_MODE = 0o600
+const LOCK_TIMEOUT_MS = 2000
+const LOCK_INITIAL_DELAY_MS = 20
+const LOCK_MAX_DELAY_MS = 200
+
+const MANAGED_CREDENTIAL_REF_RE = /^CHERRY_STUDIO_CODEMATE_(?:[A-F0-9]{12}|GATEWAY)_API_KEY$/i
+
+const DIRECT_ENDPOINTS = [
+  ENDPOINT_TYPE.ANTHROPIC_MESSAGES,
+  ENDPOINT_TYPE.OPENAI_RESPONSES,
+  ENDPOINT_TYPE.OPENAI_CHAT_COMPLETIONS
+] as const
+
+const PROTOCOL_BY_ENDPOINT: Record<(typeof DIRECT_ENDPOINTS)[number], DeepSeekHarnessProtocol> = {
+  [ENDPOINT_TYPE.ANTHROPIC_MESSAGES]: 'anthropic-messages',
+  [ENDPOINT_TYPE.OPENAI_RESPONSES]: 'openai-responses',
+  [ENDPOINT_TYPE.OPENAI_CHAT_COMPLETIONS]: 'openai-completions'
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function isAlreadyExists(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === 'EEXIST'
+}
+
+function isMissing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === 'ENOENT'
+}
+
+function parseLockOwner(content: string): LockOwner | undefined {
+  try {
+    const owner = JSON.parse(content) as Partial<LockOwner>
+    if (
+      owner.version === 1 &&
+      Number.isSafeInteger(owner.pid) &&
+      Number(owner.pid) > 0 &&
+      typeof owner.token === 'string' &&
+      owner.token.length > 0
+    ) {
+      return owner as LockOwner
+    }
+  } catch {
+    // Locks from DSH or older Cherry versions have no ownership metadata.
+  }
+  return undefined
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH'
+  }
+}
+
+async function reclaimOrphanedLock(lockPath: string): Promise<boolean> {
+  let observed: string
+  try {
+    observed = await fs.readFile(lockPath, 'utf8')
+  } catch (error) {
+    if (isMissing(error)) return true
+    throw error
+  }
+
+  const owner = parseLockOwner(observed)
+  if (!owner || isProcessAlive(owner.pid)) return false
+
+  try {
+    if ((await fs.readFile(lockPath, 'utf8')) !== observed) return false
+    await fs.unlink(lockPath)
+    return true
+  } catch (error) {
+    if (isMissing(error)) return true
+    throw error
+  }
+}
+
+async function createLock(lockPath: string): Promise<HeldLock> {
+  const handle = await fs.open(lockPath, 'wx', FILE_MODE)
+  try {
+    const owner: LockOwner = { version: 1, pid: process.pid, token: crypto.randomUUID() }
+    await handle.writeFile(JSON.stringify(owner), 'utf8')
+    return { path: lockPath, handle }
+  } catch (error) {
+    await handle.close().catch(() => {})
+    await fs.unlink(lockPath).catch(() => {})
+    throw error
+  }
+}
+
+async function acquireLock(filePath: string): Promise<HeldLock> {
+  const lockPath = `${filePath}.lock`
+  const startedAt = Date.now()
+  let backoff = LOCK_INITIAL_DELAY_MS
+
+  while (true) {
+    try {
+      return await createLock(lockPath)
+    } catch (error) {
+      if (!isAlreadyExists(error)) throw error
+      if (await reclaimOrphanedLock(lockPath)) continue
+      const elapsed = Date.now() - startedAt
+      if (elapsed >= LOCK_TIMEOUT_MS) {
+        throw new Error(`Timed out waiting for DeepSeek Harness config lock: ${path.basename(lockPath)}`)
+      }
+      await delay(Math.min(backoff, LOCK_TIMEOUT_MS - elapsed))
+      backoff = Math.min(backoff * 2, LOCK_MAX_DELAY_MS)
+    }
+  }
+}
+
+async function acquireConfigLocks(...paths: string[]): Promise<HeldLock[]> {
+  const locks: HeldLock[] = []
+  try {
+    for (const file of paths) locks.push(await acquireLock(file))
+    return locks
+  } catch (error) {
+    await releaseLocks(locks)
+    throw error
+  }
+}
+
+async function releaseLocks(locks: HeldLock[]): Promise<void> {
+  let releaseError: unknown
+  for (const lock of [...locks].reverse()) {
+    try {
+      await lock.handle.close()
+      await fs.unlink(lock.path)
+    } catch (error) {
+      releaseError ??= error
+    }
+  }
+  if (releaseError) throw releaseError
+}
+
+async function readSnapshot(filePath: AbsoluteFilePath): Promise<FileSnapshot> {
+  try {
+    return { path: filePath, content: await fs.readFile(filePath, 'utf8') }
+  } catch (error) {
+    if (isMissing(error)) return { path: filePath }
+    throw error
+  }
+}
+
+function parseMappingDocument(snapshot: FileSnapshot): Document {
+  const document = snapshot.content === undefined ? new Document({}) : parseDocument(snapshot.content)
+  if (document.errors.length > 0) {
+    throw new Error(
+      `Invalid DeepSeek Harness YAML in ${path.basename(snapshot.path)}: ${describeYamlError(document.errors[0])}`
+    )
+  }
+  if (document.contents === null) document.contents = document.createNode({})
+  if (!isMap(document.contents)) {
+    throw new Error(`DeepSeek Harness ${path.basename(snapshot.path)} must contain a YAML mapping`)
+  }
+  return document
+}
+
+function describeYamlError(error: YAMLError): string {
+  const at = error.linePos?.[0]
+  const location = at ? ` at line ${at.line}, column ${at.col}` : ''
+  return `${error.code}${location}`
+}
+
+function projectModelInput(model: Model): Array<'text' | 'image'> {
+  const declared = model.inputModalities?.filter(
+    (modality): modality is 'text' | 'image' => modality === MODALITY.TEXT || modality === MODALITY.IMAGE
+  )
+  if (declared?.length) return declared
+
+  const input: Array<'text' | 'image'> = ['text']
+  if (model.capabilities.includes(MODEL_CAPABILITY.IMAGE_RECOGNITION)) input.push('image')
+  return input
+}
+
+function projectReasoningEfforts(model: Model): false | Record<string, string | null> | undefined {
+  const selectable = model.reasoning?.selectableEfforts ?? []
+  const efforts: Record<string, string | null> = {}
+  for (const effort of selectable) {
+    if (effort === 'none') efforts.off = null
+    else if (effort !== 'auto') efforts[effort] = effort
+  }
+  const thinkingLevels = Object.keys(efforts).filter((effort) => effort !== 'off')
+  if (thinkingLevels.length > 0) return efforts
+  if (selectable.length > 0 && !selectable.includes('auto')) return false
+  return undefined
+}
+
+function updateManagedModel(
+  document: Document,
+  projection: DeepSeekHarnessProjection,
+  modelsPath: (string | number)[]
+): void {
+  if (!document.hasIn(modelsPath)) document.setIn(modelsPath, document.createNode([]))
+  const models = document.getIn(modelsPath, true)
+  if (!isSeq(models)) throw new Error(`DeepSeek Harness route ${projection.route} has a non-list models field`)
+
+  let model = models.items.find((item) => isMap(item) && item.get('id') === projection.modelId)
+  if (!model) {
+    model = document.createNode({ id: projection.modelId })
+    models.add(model)
+  }
+  if (!isMap(model)) throw new Error(`DeepSeek Harness route ${projection.route} contains an invalid model entry`)
+
+  model.set('id', projection.modelId)
+  model.set('name', projection.model.name || projection.modelId)
+  if (projection.model.contextWindow === undefined) model.delete('contextWindow')
+  else model.set('contextWindow', projection.model.contextWindow)
+  if (projection.model.maxOutputTokens === undefined) model.delete('maxTokens')
+  else model.set('maxTokens', projection.model.maxOutputTokens)
+  model.set('input', projectModelInput(projection.model))
+  const reasoningEfforts = projectReasoningEfforts(projection.model)
+  if (reasoningEfforts === undefined) model.delete('reasoningEfforts')
+  else model.set('reasoningEfforts', reasoningEfforts)
+}
+
+function updateManagedProvider(
+  document: Document,
+  projection: DeepSeekHarnessProjection,
+  routePath: (string | number)[]
+) {
+  if (document.hasIn(routePath)) {
+    const credentialRef = document.getIn([...routePath, 'apiKeyEnv'])
+    if (credentialRef !== projection.credentialRef) {
+      throw new Error(`DeepSeek Harness route ${projection.route} is not owned by CodeMate`)
+    }
+  }
+
+  document.setIn([...routePath, 'apiKeyEnv'], projection.credentialRef)
+  document.setIn([...routePath, 'displayName'], projection.displayName)
+  document.setIn([...routePath, 'api'], projection.protocol)
+  document.setIn([...routePath, 'baseURL'], projection.baseUrl)
+  document.deleteIn([...routePath, 'headers'])
+  updateManagedModel(document, projection, [...routePath, 'models'])
+}
+
+function renderSettings(snapshot: FileSnapshot, projection: DeepSeekHarnessProjection): string {
+  const document = parseMappingDocument(snapshot)
+  updateManagedProvider(document, projection, ['llm-pi-ai', 'providers', projection.route])
+  document.delete('agent-default-model')
+  if (projection.agentPreset !== 'inherit') {
+    document.setIn(['agent-presets', 'default'], projection.agentPreset)
+  }
+  return document.toString()
+}
+
+function parseProfileDocument(snapshot: FileSnapshot) {
+  const document =
+    snapshot.content === undefined
+      ? new Document([])
+      : parseDocument(snapshot.content, {
+          customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (value) => value }]
+        })
+  if (document.errors.length)
+    throw new Error(
+      `Invalid DeepSeek Harness YAML in ${path.basename(snapshot.path)}: ${describeYamlError(document.errors[0])}`
+    )
+  if (document.contents === null) document.contents = document.createNode([])
+  if (!isSeq(document.contents))
+    throw new Error(`DeepSeek Harness ${path.basename(snapshot.path)} must contain a YAML sequence`)
+  return { document, entries: document.contents }
+}
+
+function renderProfile(
+  snapshot: FileSnapshot,
+  projection: DeepSeekHarnessProjection,
+  id = 'agent-default-model',
+  catalogs: unknown[] = []
+): string {
+  const { document, entries } = parseProfileDocument(snapshot)
+  let index = entries.items.findLastIndex(
+    (item) =>
+      isMap(item) &&
+      item.get('id') === id &&
+      !item.has('insert') &&
+      (!item.has('name') || item.get('name') === `@deepseek-ai/dsh-${id}`)
+  )
+  if (index < 0) {
+    index = entries.items.length
+    entries.add(document.createNode({ id, config: {} }))
+  }
+  document.setIn([index, 'config', 'provider'], projection.route)
+  document.setIn([index, 'config', 'model'], projection.modelId)
+  document.deleteIn([index, 'config', 'reasoningEffort'])
+  let providerIndex = entries.items.findLastIndex(
+    (item) => isMap(item) && item.get('id') === 'llm-pi-ai' && !item.has('insert')
+  )
+  if (providerIndex < 0) {
+    providerIndex = entries.items.length
+    entries.add(document.createNode({ id: 'llm-pi-ai', config: {} }))
+  }
+  const providersPath = [providerIndex, 'config', 'providers']
+  // DSH migrates settings into just the active profile; retain its catalogs in the shared home layer.
+  for (const catalog of catalogs) {
+    if (!isMap(catalog)) continue
+    for (const { key, value } of catalog.items) {
+      if (!isMap(value)) continue
+      const credentialRef = value.get('apiKeyEnv')
+      if (typeof credentialRef !== 'string' || !MANAGED_CREDENTIAL_REF_RE.test(credentialRef)) continue
+      const routePath = [...providersPath, String(key)]
+      if (!document.hasIn(routePath)) document.setIn(routePath, value.clone())
+      else {
+        if (document.getIn([...routePath, 'apiKeyEnv']) !== credentialRef)
+          throw new Error(`DeepSeek Harness route ${String(key)} is not owned by CodeMate`)
+        const sourceModels = value.get('models')
+        const targetModels = document.getIn([...routePath, 'models'])
+        if (isSeq(sourceModels) && targetModels === undefined)
+          document.setIn([...routePath, 'models'], sourceModels.clone())
+        else if (isSeq(sourceModels) && isSeq(targetModels)) {
+          for (const model of sourceModels.items) {
+            if (isMap(model) && !targetModels.items.some((item) => isMap(item) && item.get('id') === model.get('id')))
+              targetModels.add(model.clone())
+          }
+        }
+      }
+    }
+  }
+  updateManagedProvider(document, projection, [...providersPath, projection.route])
+  return document.toString()
+}
+
+function renderGatewayPatch(
+  sources: readonly (readonly [id: string, file: FileSnapshot & { written: string }])[],
+  route: string,
+  baseUrl: string,
+  credentialRef: string
+): string {
+  const patch = new Document([])
+  // Cordis replaces plugin configs wholesale; carry forward each effective config.
+  for (const [id, file] of sources) {
+    const { entries } = parseProfileDocument({ path: file.path, content: file.written })
+    const entry = entries.items.findLast((item) => isMap(item) && item.get('id') === id && !item.has('insert'))
+    if (!isMap(entry)) throw new Error(`Missing DeepSeek Harness ${id} configuration`)
+    patch.add(patch.createNode({ id, config: entry.get('config', true)?.clone() }))
+  }
+  const provider = [sources.length - 1, 'config', 'providers', route]
+  patch.setIn([...provider, 'baseURL'], baseUrl)
+  patch.setIn([...provider, 'apiKeyEnv'], credentialRef)
+  return patch.toString()
+}
+
+/**
+ * Renders a `--patch` overlay that routes one DSH process to the Cherry gateway. The user's DSH home is
+ * read but never written; `plugin` is the profile entry that selects the model.
+ */
+export async function renderDeepSeekHarnessGatewayPatch(
+  configDir: AbsoluteFilePath,
+  projection: DeepSeekHarnessProjection,
+  plugin: 'acp' | 'agent-default-model',
+  credentialRef: string
+): Promise<string> {
+  const files = configFiles(configDir)
+  const [settings, profile, acp] = await Promise.all([
+    readSnapshot(files.settings),
+    readSnapshot(files.profile),
+    readSnapshot(files.acp)
+  ])
+  const rendered = { ...profile, written: renderHomeProfile(profile, settings, acp, projection) }
+  const selection = plugin === 'acp' ? { ...acp, written: renderProfile(acp, projection, 'acp') } : rendered
+  return renderGatewayPatch(
+    [
+      [plugin, selection],
+      ['llm-pi-ai', rendered]
+    ],
+    projection.route,
+    projection.baseUrl,
+    credentialRef
+  )
+}
+
+/** Writes only the user's chosen agent preset, for selections whose model reaches DSH through a patch. */
+export async function writeDeepSeekHarnessAgentPreset(
+  configDir: AbsoluteFilePath,
+  agentPreset: DeepSeekHarnessProjection['agentPreset']
+): Promise<void> {
+  if (agentPreset === 'inherit') return
+  const { settings: settingsPath } = configFiles(configDir)
+  await withDeepSeekHarnessConfigLock(configDir, async () => {
+    const document = parseMappingDocument(await readSnapshot(settingsPath))
+    if (document.getIn(['agent-presets', 'default']) === agentPreset) return
+    document.setIn(['agent-presets', 'default'], agentPreset)
+    await atomicWriteFile(settingsPath, document.toString(), { mode: FILE_MODE })
+  })
+}
+
+function renderHeadlessProfile(snapshot: FileSnapshot): string {
+  const { document, entries } = parseProfileDocument(snapshot)
+  for (const id of ['credentials', 'authorization', 'deepseek-account']) {
+    const entry = entries.items.findLast((item) => isMap(item) && item.get('id') === id && !item.has('insert'))
+    if (isMap(entry)) entry.set('disabled', false)
+    else document.add(document.createNode({ id, disabled: false }))
+  }
+  return document.toString()
+}
+
+function renderCredentials(snapshot: FileSnapshot, credentialRef: string, credentialValue: string): string {
+  const document = parseMappingDocument(snapshot)
+  if (snapshot.content === undefined) {
+    document.set('version', 1)
+    document.set('refs', document.createNode({}))
+  }
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(credentialRef)) {
+    throw new Error(`DeepSeek Harness credential reference ${JSON.stringify(credentialRef)} is invalid`)
+  }
+  // DSH 0.1.1 nests entries under `version: 1` + `refs:` and rejects unknown
+  // top-level keys, including the one Cherry used to write there. Any other
+  // document stays flat: pre-0.1.1 builds read it, and 0.1.1 migrates it itself.
+  if (document.get('version') === 1) {
+    if (document.getIn(['refs']) == null) document.setIn(['refs'], document.createNode({}))
+    // Heal files polluted by older Cherry builds that wrote managed keys at
+    // top-level: DSH 0.1.1 rejects any unknown top-level key, so every stale
+    // CHERRY_STUDIO_CODEMATE_*_API_KEY entry must be removed, not just the
+    // one for the current provider.
+    if (isMap(document.contents)) {
+      for (const pair of [...document.contents.items]) {
+        const rawKey = (pair.key as { value?: unknown })?.value
+        const key = typeof rawKey === 'string' ? rawKey : String(pair.key)
+        if (MANAGED_CREDENTIAL_REF_RE.test(key)) document.delete(key)
+      }
+    }
+    document.setIn(['refs', credentialRef], credentialValue)
+  } else {
+    document.setIn([credentialRef], credentialValue)
+  }
+  return document.toString()
+}
+
+async function restoreSnapshot(snapshot: FileSnapshot): Promise<void> {
+  if (snapshot.content === undefined) {
+    await fs.unlink(snapshot.path).catch((error) => {
+      if (!isMissing(error)) throw error
+    })
+  } else {
+    await atomicWriteFile(snapshot.path, snapshot.content, { mode: FILE_MODE })
+  }
+}
+
+async function restoreSnapshots(...snapshots: FileSnapshot[]): Promise<void> {
+  const failures: unknown[] = []
+  for (const snapshot of snapshots) {
+    await restoreSnapshot(snapshot).catch((error) => failures.push(error))
+  }
+  if (failures.length > 0) throw new AggregateError(failures, 'Failed to restore DeepSeek Harness config files')
+}
+
+function sameSnapshotContent(snapshot: FileSnapshot, expected: string): boolean {
+  return snapshot.content === expected
+}
+
+export function resolveDeepSeekHarnessEndpoint(
+  provider: Provider,
+  model: Model
+): { endpoint: EndpointType; protocol: DeepSeekHarnessProtocol; baseUrl: string } {
+  const isSupported = (endpoint: EndpointType | undefined): endpoint is (typeof DIRECT_ENDPOINTS)[number] =>
+    Boolean(endpoint && DIRECT_ENDPOINTS.includes(endpoint as (typeof DIRECT_ENDPOINTS)[number]))
+  const hasBaseUrl = (endpoint: EndpointType): boolean => Boolean(provider.endpointConfigs?.[endpoint]?.baseUrl)
+  const declaredModelEndpoints = model.endpointTypes?.length ? model.endpointTypes.filter(isSupported) : undefined
+  const endpoint = declaredModelEndpoints
+    ? declaredModelEndpoints.find(hasBaseUrl)
+    : isSupported(provider.defaultChatEndpoint) && hasBaseUrl(provider.defaultChatEndpoint)
+      ? provider.defaultChatEndpoint
+      : DIRECT_ENDPOINTS.find(hasBaseUrl)
+
+  if (!endpoint) throw new Error(`Provider ${provider.id} has no DeepSeek Harness compatible endpoint`)
+  const rawBaseUrl = provider.endpointConfigs?.[endpoint]?.baseUrl
+  if (!rawBaseUrl) throw new Error(`Provider ${provider.id} has no API host configured for ${endpoint}`)
+  const baseUrl =
+    endpoint === ENDPOINT_TYPE.ANTHROPIC_MESSAGES
+      ? withoutTrailingApiVersion(formatApiHost(rawBaseUrl, false))
+      : formatApiHost(rawBaseUrl)
+  return { endpoint, protocol: PROTOCOL_BY_ENDPOINT[endpoint], baseUrl }
+}
+
+export function createDeepSeekHarnessDirectIdentity(
+  providerId: string,
+  protocol: DeepSeekHarnessProtocol
+): {
+  route: string
+  credentialRef: string
+} {
+  const hash = crypto.createHash('sha256').update(`${providerId}\0${protocol}`).digest('hex').slice(0, 12)
+  return {
+    route: `cherry-studio-codemate-${hash}`,
+    credentialRef: `CHERRY_STUDIO_CODEMATE_${hash.toUpperCase()}_API_KEY`
+  }
+}
+
+export async function withDeepSeekHarnessConfigLock<T>(configDir: string, write: () => Promise<T>): Promise<T> {
+  const paths = [
+    CREDENTIALS_FILE,
+    SETTINGS_FILE,
+    PROFILE_FILE,
+    'profiles/headless/package.json',
+    'profiles/acp/package.json'
+  ].map((file) => path.join(configDir, file))
+  for (const file of paths) await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 })
+  const locks = await acquireConfigLocks(...paths)
+  try {
+    return await write()
+  } finally {
+    await releaseLocks(locks)
+  }
+}
+
+function configFiles(configDir: AbsoluteFilePath) {
+  const file = (...segments: string[]) => AbsoluteFilePathSchema.parse(path.join(configDir, ...segments))
+  return {
+    credentials: file(CREDENTIALS_FILE),
+    settings: file(SETTINGS_FILE),
+    profile: file(PROFILE_FILE),
+    headless: file('profiles', 'headless', PROFILE_FILE),
+    acp: file('profiles', 'acp', PROFILE_FILE)
+  }
+}
+
+function renderHomeProfile(
+  profile: FileSnapshot,
+  settings: FileSnapshot,
+  acp: FileSnapshot,
+  projection: DeepSeekHarnessProjection
+): string {
+  return renderProfile(profile, projection, 'agent-default-model', [
+    parseMappingDocument(settings).getIn(['llm-pi-ai', 'providers']),
+    ...parseProfileDocument(acp).entries.items.flatMap((item) =>
+      isMap(item) && item.get('id') === 'llm-pi-ai' && !item.has('insert') ? [item.getIn(['config', 'providers'])] : []
+    )
+  ])
+}
+
+export async function writeDeepSeekHarnessConfig(
+  configDir: AbsoluteFilePath,
+  projection: DeepSeekHarnessProjection
+): Promise<DeepSeekHarnessConfigReceipt> {
+  const {
+    credentials: credentialsPath,
+    settings: settingsPath,
+    profile: profilePath,
+    headless: headlessPath,
+    acp: acpPath
+  } = configFiles(configDir)
+  return withDeepSeekHarnessConfigLock(configDir, async () => {
+    const credentials = await readSnapshot(credentialsPath)
+    const settings = await readSnapshot(settingsPath)
+    const profile = await readSnapshot(profilePath)
+    const headless = await readSnapshot(headlessPath)
+    const acp = await readSnapshot(acpPath)
+    const writtenCredentials = renderCredentials(credentials, projection.credentialRef, projection.credentialValue)
+    const writtenSettings = renderSettings(settings, projection)
+    const writtenProfile = renderHomeProfile(profile, settings, acp, projection)
+    const writtenHeadless = renderHeadlessProfile(headless)
+    const writtenAcp = renderProfile(acp, projection, 'acp')
+
+    try {
+      await atomicWriteFile(credentialsPath, writtenCredentials, { mode: FILE_MODE })
+      await atomicWriteFile(settingsPath, writtenSettings, { mode: FILE_MODE })
+      await atomicWriteFile(profilePath, writtenProfile, { mode: FILE_MODE })
+      await atomicWriteFile(headlessPath, writtenHeadless, { mode: FILE_MODE })
+      await atomicWriteFile(acpPath, writtenAcp, { mode: FILE_MODE })
+    } catch (error) {
+      try {
+        await restoreSnapshots(acp, headless, profile, settings, credentials)
+      } catch (rollbackError) {
+        throw new AggregateError([error, rollbackError], 'Failed to roll back DeepSeek Harness config transaction')
+      }
+      throw error
+    }
+
+    return {
+      credentials: { ...credentials, written: writtenCredentials },
+      settings: { ...settings, written: writtenSettings },
+      profile: { ...profile, written: writtenProfile },
+      headless: { ...headless, written: writtenHeadless },
+      acp: { ...acp, written: writtenAcp }
+    }
+  })
+}
+
+export async function rollbackDeepSeekHarnessConfig(receipt: DeepSeekHarnessConfigReceipt): Promise<boolean> {
+  const snapshots = [receipt.credentials, receipt.settings, receipt.profile, receipt.headless, receipt.acp]
+  const locks = await acquireConfigLocks(
+    ...snapshots.map((snapshot) =>
+      snapshot === receipt.headless || snapshot === receipt.acp
+        ? path.join(path.dirname(snapshot.path), 'package.json')
+        : snapshot.path
+    )
+  )
+  try {
+    for (const snapshot of snapshots) {
+      if (!sameSnapshotContent(await readSnapshot(snapshot.path), snapshot.written)) return false
+    }
+    await restoreSnapshots(...snapshots.toReversed())
+    return true
+  } finally {
+    await releaseLocks(locks)
+  }
+}

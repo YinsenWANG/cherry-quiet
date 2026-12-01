@@ -1,0 +1,520 @@
+/**
+ * AI SDK execution and stream lifecycle. See `docs/dev/references/ai/agent-loop.md`.
+ */
+
+import {
+  type FinishReason,
+  InvalidResponseDataError,
+  type LanguageModelUsage,
+  type ModelMessage,
+  stepCountIs,
+  type ToolSet,
+  type UIMessage,
+  type UIMessageChunk
+} from 'ai'
+
+import { createAgent, createExecutor } from '@cherrystudio/ai-core'
+import type { StringKeys } from '@cherrystudio/ai-core/provider'
+import { logAiFailure } from '@main/ai/errorReporting'
+import { isAbortError } from '@main/utils/error'
+
+import { usesAnthropicMessagesSdk } from '../../messages/anthropicThinking'
+import { ALL_MEDIA, routeToolResultMedia } from '../../messages/messageCapabilities'
+import { toModelMessages } from '../../messages/messageRules'
+import type { AppProviderSettingsMap } from '../../types'
+import { getTerminalModelError } from '../../utils/retryError'
+import { serializeError } from '../../utils/serializeError'
+import { classifyAiSdkFailure, isMissingFinishReason, MissingFinishReasonError } from './failureFacts'
+import { logger, safeCall, wrapForwardedHook, wrapToolsWithExecutionHooks } from './loop/hookRunner'
+import { resolveToolLoopTerminalError } from './loop/toolLoopTermination'
+import type { AgentLoopHooks, AgentLoopParams } from './loop/types'
+import { attachUsageObserver } from './observers/usage'
+import { composeHooks } from './params/composeHooks'
+
+type AppProviderKey = StringKeys<AppProviderSettingsMap>
+
+function normalizeStreamError(error: unknown, providerId: string, modelId: string): unknown {
+  if (isMissingFinishReason(error)) {
+    return new MissingFinishReasonError(error, providerId, modelId)
+  }
+  return error
+}
+
+type ObserverMap = {
+  [K in keyof AgentLoopHooks]?: Array<NonNullable<AgentLoopHooks[K]>>
+}
+
+export class Agent<T extends AppProviderKey = AppProviderKey> {
+  private readonly observers: ObserverMap = {}
+  private currentWriter?: WritableStreamDefaultWriter<UIMessageChunk>
+
+  constructor(public readonly params: AgentLoopParams<T>) {
+    attachUsageObserver(this)
+  }
+
+  /** Internal observer — composes ahead of caller hookParts via `composeHooks`. */
+  on<K extends keyof AgentLoopHooks>(key: K, fn: NonNullable<AgentLoopHooks[K]>): () => void {
+    const list = (this.observers[key] ??= []) as Array<NonNullable<AgentLoopHooks[K]>>
+    list.push(fn)
+    return () => {
+      const i = list.indexOf(fn)
+      if (i >= 0) list.splice(i, 1)
+    }
+  }
+
+  /** No-op when no `stream()` is in flight. Used by `attachUsageObserver`. */
+  write(chunk: UIMessageChunk): void {
+    void this.currentWriter?.write(chunk).catch(() => {
+      // Writer may already be closing from a peer cancel — swallow.
+    })
+  }
+
+  private composedHooks(): AgentLoopHooks {
+    const parts: Array<Partial<AgentLoopHooks>> = []
+    for (const key of Object.keys(this.observers) as Array<keyof AgentLoopHooks>) {
+      const list = this.observers[key]
+      if (!list) continue
+      for (const fn of list) {
+        parts.push({ [key]: fn })
+      }
+    }
+    if (this.params.hookParts) parts.push(...this.params.hookParts)
+    return composeHooks(parts)
+  }
+
+  private async buildExecution(hooks: AgentLoopHooks) {
+    const params = this.params
+    const opts = params.options ?? {}
+    const settings = {
+      toolChoice: opts.toolChoice,
+      activeTools: opts.activeTools,
+      maxOutputTokens: opts.maxOutputTokens,
+      temperature: opts.temperature,
+      topP: opts.topP,
+      topK: opts.topK,
+      presencePenalty: opts.presencePenalty,
+      frequencyPenalty: opts.frequencyPenalty,
+      stopSequences: opts.stopSequences,
+      seed: opts.seed,
+      maxRetries: opts.maxRetries,
+      timeout: opts.timeout,
+      headers: opts.headers,
+      providerOptions: opts.providerOptions,
+      experimental_telemetry: opts.telemetry,
+      experimental_context: opts.context,
+      experimental_download: opts.download,
+      onStepFinish: wrapForwardedHook('onStepFinish', hooks.onStepFinish)
+    }
+    if (params.contextOwner === 'caller') {
+      const executor = await createExecutor<AppProviderSettingsMap, T>(
+        params.providerId,
+        params.providerSettings,
+        params.plugins
+      )
+      const tools = params.tools
+        ? Object.fromEntries(
+            Object.entries(params.tools).map(([name, tool]) => [name, { ...tool, execute: undefined }])
+          )
+        : undefined
+      const singleStep = {
+        ...settings,
+        output: opts.output,
+        model: params.modelId,
+        system: params.system,
+        tools,
+        maxRetries: params.wrapModel ? 0 : (opts.maxRetries ?? 0),
+        stopWhen: stepCountIs(1)
+      }
+      return {
+        stream: (input: { messages: ModelMessage[]; abortSignal?: AbortSignal }) =>
+          executor.streamText({ ...singleStep, ...input }, params.wrapModel),
+        generate: (input: ({ prompt: string } | { messages: ModelMessage[] }) & { abortSignal?: AbortSignal }) =>
+          executor.generateText({ ...singleStep, ...input }, params.wrapModel)
+      }
+    }
+    const toolsWithHooks = wrapToolsWithExecutionHooks(params.tools, hooks)
+    const forwardedPrepareStep = wrapForwardedHook('prepareStep', hooks.prepareStep)
+    const prepareStep: AgentLoopHooks['prepareStep'] = async (options) => {
+      const routedMessages = routeToolResultMedia(
+        options.messages,
+        params.mediaCapabilities ?? ALL_MEDIA,
+        params.toolResultMediaCapabilities ?? params.mediaCapabilities ?? ALL_MEDIA
+      )
+      const prepared = await forwardedPrepareStep?.({ ...options, messages: routedMessages })
+      const preparedMessages = prepared?.messages
+        ? routeToolResultMedia(
+            prepared.messages,
+            params.mediaCapabilities ?? ALL_MEDIA,
+            params.toolResultMediaCapabilities ?? params.mediaCapabilities ?? ALL_MEDIA
+          )
+        : routedMessages
+
+      if (!prepared && preparedMessages === options.messages) return undefined
+      return { ...prepared, ...(preparedMessages !== options.messages && { messages: preparedMessages }) }
+    }
+    return createAgent<AppProviderSettingsMap, T, ToolSet>({
+      providerId: params.providerId,
+      providerSettings: params.providerSettings,
+      modelId: params.modelId,
+      plugins: params.plugins,
+      wrapModel: params.wrapModel,
+      agentSettings: {
+        ...settings,
+        tools: toolsWithHooks,
+        instructions: params.system,
+        stopWhen: opts.stopWhen,
+        experimental_repairToolCall: opts.repairToolCall,
+        prepareStep
+      }
+    })
+  }
+
+  async generate(
+    input: { prompt: string } | { messages: ModelMessage[] },
+    signal?: AbortSignal,
+    mode: 'generate' | 'stream' = 'generate',
+    /** Stream mode only: each text delta as it arrives, before the result resolves. */
+    onTextDelta?: (delta: string) => void
+  ): Promise<{ text: string; usage: LanguageModelUsage; finishReason: FinishReason; rawFinishReason?: string }> {
+    const hooks = this.composedHooks()
+    try {
+      await safeCall('onStart', hooks.onStart)
+      signal?.throwIfAborted()
+      const execution = await this.buildExecution(hooks)
+      const generateInput =
+        'prompt' in input
+          ? { prompt: input.prompt, ...(signal && { abortSignal: signal }) }
+          : {
+              // Same wire-media gate `stream()` applies: without it, structured tool-result
+              // media (images/audio) rides as JSON/base64 or is rejected on OpenAI/Ollama.
+              messages: routeToolResultMedia(
+                input.messages,
+                this.params.mediaCapabilities ?? ALL_MEDIA,
+                this.params.toolResultMediaCapabilities ?? this.params.mediaCapabilities ?? ALL_MEDIA
+              ),
+              ...(signal && { abortSignal: signal })
+            }
+      const result = await (async () => {
+        if (mode === 'generate') return execution.generate(generateInput)
+
+        const stream = await execution.stream({
+          messages:
+            'prompt' in generateInput ? [{ role: 'user', content: generateInput.prompt }] : generateInput.messages,
+          ...(signal && { abortSignal: signal })
+        })
+        let finished = false
+        for await (const part of stream.fullStream) {
+          signal?.throwIfAborted()
+          if (part.type === 'error') throw part.error
+          if (part.type === 'abort') throw signal?.reason ?? new Error('Model check aborted')
+          if (part.type === 'finish') finished = true
+          if (part.type === 'text-delta') onTextDelta?.(part.text)
+        }
+        signal?.throwIfAborted()
+        const [text, usage, finishReason, rawFinishReason, steps] = await Promise.all([
+          stream.text,
+          stream.usage,
+          stream.finishReason,
+          stream.rawFinishReason,
+          stream.steps
+        ])
+        if (!finished || !text.trim() || (finishReason !== 'stop' && finishReason !== 'length')) {
+          throw new InvalidResponseDataError({ message: 'Invalid response from model check', data: undefined })
+        }
+        return { text, usage, finishReason, rawFinishReason, steps }
+      })()
+      signal?.throwIfAborted()
+      const terminalError =
+        this.params.contextOwner === 'caller'
+          ? undefined
+          : resolveToolLoopTerminalError({
+              steps: result.steps,
+              stopWhen: this.params.options?.stopWhen
+            })
+      if (terminalError) throw terminalError
+      await safeCall('onFinish', hooks.onFinish)
+      return {
+        text: result.text,
+        usage: result.usage,
+        finishReason: result.finishReason,
+        ...(result.rawFinishReason === undefined ? {} : { rawFinishReason: result.rawFinishReason })
+      }
+    } catch (err) {
+      const isCancellation = signal?.aborted === true && (err === signal.reason || isAbortError(err))
+      if (isCancellation) {
+        await safeCall('onAbort', hooks.onAbort)
+        throw err
+      }
+
+      logAiFailure(logger, 'agent generate error', err, 'agent.ai_sdk.generate', classifyAiSdkFailure(err))
+      const terminalError = getTerminalModelError(err)
+      if (hooks.onError) {
+        try {
+          await hooks.onError({
+            error: terminalError instanceof Error ? terminalError : new Error(String(terminalError))
+          })
+        } catch (hookErr) {
+          logAiFailure(logger, 'hooks.onError threw; rethrowing original', hookErr, 'agent.ai_sdk.hook', {
+            source: 'application',
+            kind: 'defect',
+            reason: 'hook_failed',
+            outcome: 'failed',
+            runtime: 'ai-sdk'
+          })
+        }
+      }
+      throw terminalError
+    }
+  }
+
+  stream(initialMessages: UIMessage[], signal: AbortSignal): ReadableStream<UIMessageChunk> {
+    const params = this.params
+    let outputController!: TransformStreamDefaultController<UIMessageChunk>
+    let terminalOutcome: 'running' | 'success' | 'abort' = 'running'
+    let committingFinish = false
+    const claimTerminalOutcome = (outcome: 'success' | 'abort'): boolean => {
+      if (terminalOutcome !== 'running') return false
+      terminalOutcome = outcome
+      return true
+    }
+    const { readable, writable } = new TransformStream<UIMessageChunk, UIMessageChunk>({
+      start(controller) {
+        outputController = controller
+      },
+      transform(chunk, controller) {
+        // The final finish becomes success only at the actual enqueue boundary.
+        // Until then an abort may terminate a backpressured write without
+        // publishing a success marker.
+        if (committingFinish && chunk.type === 'finish' && !claimTerminalOutcome('success')) return
+        controller.enqueue(chunk)
+      }
+    })
+    const writer = writable.getWriter()
+    this.currentWriter = writer
+    const hooks = this.composedHooks()
+
+    let writerSettled = false
+    const settleWriter = async (failure?: { error: unknown }): Promise<void> => {
+      if (writerSettled) return
+      writerSettled = true
+      this.currentWriter = undefined
+      try {
+        if (failure) {
+          await writer.abort(failure.error)
+        } else {
+          await writer.close()
+        }
+      } catch {
+        // The transform stream's writer may already be closing from a peer
+        // cancel; we only care that the terminal state was signalled once.
+      }
+    }
+
+    const invokeOnError = async (err: unknown): Promise<'retry' | 'abort' | void> => {
+      if (!hooks.onError) return undefined
+      try {
+        return await hooks.onError({
+          error: err instanceof Error ? err : new Error(serializeError(err).message ?? 'Unknown AI error')
+        })
+      } catch (hookErr) {
+        logAiFailure(logger, 'hooks.onError threw; aborting run', hookErr, 'agent.ai_sdk.hook', {
+          source: 'application',
+          kind: 'defect',
+          reason: 'hook_failed',
+          outcome: 'failed',
+          runtime: 'ai-sdk'
+        })
+        return 'abort'
+      }
+    }
+
+    const commitFinish = async (finish: Extract<UIMessageChunk, { type: 'finish' }>): Promise<boolean> => {
+      const abortBeforeFinish = () => {
+        if (!claimTerminalOutcome('abort')) return
+        try {
+          // Closes the readable side cleanly and rejects the pending writable
+          // operation, so a backpressured finish cannot be delivered later.
+          outputController.terminate()
+        } catch {
+          // A peer may already have cancelled the readable side.
+        }
+      }
+
+      signal.addEventListener('abort', abortBeforeFinish, { once: true })
+      try {
+        if (signal.aborted) abortBeforeFinish()
+        if (terminalOutcome === 'abort') return false
+
+        committingFinish = true
+        await writer.write(finish)
+        return terminalOutcome === 'success'
+      } catch (error) {
+        if (terminalOutcome === 'abort') return false
+        throw error
+      } finally {
+        committingFinish = false
+        signal.removeEventListener('abort', abortBeforeFinish)
+      }
+    }
+
+    ;(async () => {
+      await safeCall('onStart', hooks.onStart)
+
+      const execution = await this.buildExecution(hooks)
+
+      const messages = initialMessages
+      // Shape only the conversion input — keep `messages` (originalMessages for the
+      // UI stream) untouched, so placeholders/strips never leak to the UI. See #16195.
+      const modelMessages = await toModelMessages(
+        initialMessages,
+        params.mediaCapabilities,
+        params.tools,
+        params.toolResultMediaCapabilities,
+        {
+          preserveSignedGeminiWhitespace: true,
+          preserveEmptyAnthropicThinking: usesAnthropicMessagesSdk(params.providerId, {
+            endpointType: params.endpointType,
+            sdkConfig: { modelId: params.modelId }
+          })
+        }
+      )
+      let hasUsedProvidedMessageId = false
+
+      const result = await execution.stream({
+        messages: modelMessages,
+        abortSignal: signal
+      })
+
+      // AI SDK converts errors to lossy UI chunks. Keep the originals in the
+      // same order as the error-bearing chunks so terminal provider failures
+      // retain their metadata without stealing an earlier tool error.
+      const capturedUiErrors: Array<{ error: unknown }> = []
+      const uiStream = result.toUIMessageStream({
+        originalMessages: messages,
+        sendSources: true,
+        messageMetadata: ({ part }) =>
+          params.contextOwner === 'caller' && part.type === 'finish-step'
+            ? { providerMetadata: part.providerMetadata, rawFinishReason: part.rawFinishReason }
+            : undefined,
+        onError: (error) => {
+          capturedUiErrors.push({ error })
+          return error instanceof Error ? error.message : String(error)
+        },
+        generateMessageId: () => {
+          if (!hasUsedProvidedMessageId && params.messageId) {
+            hasUsedProvidedMessageId = true
+            return params.messageId
+          }
+          return crypto.randomUUID()
+        }
+      })
+      const reader = uiStream.getReader()
+      let readFailure: { error: unknown } | undefined
+      let pendingFinish: Extract<UIMessageChunk, { type: 'finish' }> | undefined
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+
+          // AI SDK calls `onError` for invalid tool input, local tool execution
+          // errors, and terminal stream errors. Consume all three projections
+          // in FIFO order; only a terminal error rejects the agent stream.
+          const capturedError =
+            value.type === 'tool-input-error' ||
+            (value.type === 'tool-output-error' && !value.providerExecuted) ||
+            value.type === 'error'
+              ? capturedUiErrors.shift()
+              : undefined
+          if (value.type === 'error' && capturedError) {
+            await reader.cancel(capturedError.error).catch(() => {})
+            throw capturedError.error
+          }
+          if (signal.aborted) break
+          // Hold the success-looking finish marker until the loop result has
+          // been classified. A cap-triggered or terminal-tool stop must reach
+          // persistence as an error instead of briefly completing as success.
+          if (value.type === 'finish') {
+            pendingFinish = value
+            continue
+          }
+          await writer.write(value)
+        }
+      } catch (error) {
+        readFailure = { error }
+      } finally {
+        reader.releaseLock()
+      }
+      if (readFailure) throw readFailure.error
+      if (signal.aborted) {
+        await safeCall('onAbort', hooks.onAbort)
+        return
+      }
+
+      const steps = await Promise.resolve(result.steps)
+      if (signal.aborted) {
+        await safeCall('onAbort', hooks.onAbort)
+        return
+      }
+      const terminalError =
+        this.params.contextOwner === 'caller'
+          ? undefined
+          : resolveToolLoopTerminalError({
+              steps: steps ?? [],
+              stopWhen: params.options?.stopWhen
+            })
+      if (terminalError) throw terminalError
+      if (pendingFinish) {
+        if (!(await commitFinish(pendingFinish))) {
+          await safeCall('onAbort', hooks.onAbort)
+          return
+        }
+      } else if (signal.aborted || !claimTerminalOutcome('success')) {
+        await safeCall('onAbort', hooks.onAbort)
+        return
+      }
+
+      // onFinish is success-only by current design: it fires only when the
+      // stream drains cleanly, never on the error/abort path below. Errors
+      // route through invokeOnError; aborts settle the writer cleanly.
+      // Failed-turn analytics accumulate via onStepFinish and flush from
+      // onError rather than rely on onFinish. Whether onFinish should become
+      // terminal is a deferred design decision — see agent-loop.md.
+      await safeCall('onFinish', hooks.onFinish)
+    })()
+      .then(() => settleWriter())
+      .catch(async (err) => {
+        const isCancellation = signal.aborted && (err === signal.reason || isAbortError(err))
+        if (isCancellation) {
+          await safeCall('onAbort', hooks.onAbort)
+          await settleWriter()
+          return
+        }
+
+        const streamError = normalizeStreamError(
+          getTerminalModelError(err),
+          params.errorContext?.providerId ?? params.providerId,
+          params.errorContext?.modelId ?? params.modelId
+        )
+        const action = await invokeOnError(streamError)
+        const failure = classifyAiSdkFailure(err)
+        if (action === 'retry') {
+          // TODO: retry logic
+          // retry is reserved for a future implementation — today the loop logs and aborts.
+          logAiFailure(
+            logger,
+            'agentLoop onError returned retry; retry not implemented — aborting',
+            streamError,
+            'agent.ai_sdk.stream',
+            failure,
+            {},
+            'warn'
+          )
+        } else {
+          logAiFailure(logger, 'agentLoop error', streamError, 'agent.ai_sdk.stream', failure)
+        }
+        await settleWriter({ error: streamError })
+      })
+
+    return readable
+  }
+}

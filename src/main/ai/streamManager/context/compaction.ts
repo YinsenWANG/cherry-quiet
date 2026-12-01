@@ -1,0 +1,123 @@
+import { ContextPrompts } from '@cherrystudio/ai-core'
+
+/**
+ * Lightweight row view for compaction. Built from a raw cherry `Message`
+ * (id, role, data.parts, compactionSummary). Kept separate from `CherryUIMessage`
+ * so the helpers are pure and trivially testable.
+ */
+export interface CompactionRow {
+  id: string
+  role: string
+  parts: Array<{ type: string; text?: string; [k: string]: unknown }>
+  modelId?: string
+  /** Durable summary covering the conversation up to AND INCLUDING this row. */
+  compactionSummary?: string
+}
+
+/** Synthetic id for an injected summary message — never collides with a real UUID. */
+export function summaryMessageId(boundaryId: string): string {
+  return `compaction:${boundaryId}`
+}
+
+/**
+ * Build the injected summary row (role 'user', continuation-framed).
+ *
+ * Two manifest sections restore the call signals that folding erases. Both are
+ * APPEND-ONLY and render nothing when their kind is absent, so a conversation
+ * that has neither keeps byte-identical summary text and provider prefix
+ * caches hold (the extension contract in `retainedContext.ts`).
+ *
+ * `attachmentHandles` — the folded user message's file parts are gone from the
+ * served view, so without this line the model has no idea an attachment exists
+ * or what name `read_file` accepts (runtime-test finding #2).
+ *
+ * `persistedOutputPaths` — same hole one level down: a folded `<persisted-output>`
+ * marker keeps its blob on the fs_read allow-list, but the marker (and with it
+ * the physical path fs_read requires) is no longer in the prompt, so the model
+ * held a capability it had no legal argument for. Live markers are NOT listed
+ * here — they still carry their own path via `getVFSOffloadReminder`.
+ *
+ * Callers pass ONLY what is folded BEHIND the boundary for both, which is what
+ * makes this row a pure function of the boundary: attaching a file or
+ * offloading another output later never rewrites its bytes. Handles and paths
+ * match the request-level allow-list because both are left-to-right folds — a
+ * prefix's values equal the full pass's.
+ */
+export function summaryRow(
+  boundaryId: string,
+  summary: string,
+  attachmentHandles?: readonly string[],
+  persistedOutputPaths?: readonly string[]
+): CompactionRow {
+  const attachments = attachmentHandles?.length
+    ? `\n\n[Files attached in this conversation remain readable in full via the read_file tool: ${attachmentHandles.join(', ')}]`
+    : ''
+  const persisted = persistedOutputPaths?.length
+    ? `\n\n[Tool output archived from this conversation remains readable in full via the fs_read tool at: ${persistedOutputPaths.join(', ')}]`
+    : ''
+  return {
+    id: summaryMessageId(boundaryId),
+    role: 'user',
+    parts: [{ type: 'text', text: ContextPrompts.getCompactSummaryWrapper(summary) + attachments + persisted }]
+  }
+}
+
+/** Index of the DEEPEST row carrying a compactionSummary, or -1. */
+export function findDeepestMarker(rows: CompactionRow[]): number {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (rows[i].compactionSummary) return i
+  }
+  return -1
+}
+
+/**
+ * Replace the marker-covered prefix with a single summary message.
+ * Returns the rows unchanged when no row carries a marker. Otherwise returns
+ * `[summary(deepest)] + rows after the deepest marker`.
+ */
+export function applyDeepestMarker(
+  rows: CompactionRow[],
+  attachmentHandles?: readonly string[],
+  persistedOutputPaths?: readonly string[]
+): CompactionRow[] {
+  const d = findDeepestMarker(rows)
+  if (d < 0) return rows
+  // non-null: findDeepestMarker only returns an index whose compactionSummary is truthy
+  return [
+    summaryRow(rows[d].id, rows[d].compactionSummary!, attachmentHandles, persistedOutputPaths),
+    ...rows.slice(d + 1)
+  ]
+}
+
+/**
+ * Snap a keep boundary to a `user` row: returns the index (within `rows`) of the
+ * EARLIEST user row whose suffix still fits `keepBudget` — i.e. the first row to KEEP.
+ *
+ * Walks from the tail accumulating tokens and stops as soon as the budget is
+ * exceeded (no earlier row can fit). Returns null when everything fits (no
+ * compaction) or when the boundary would be index 0 (keep all). Floor: if no
+ * user row fits, the LAST user row is kept anyway (its exchange stays verbatim).
+ */
+export async function planKeepBoundary(
+  rows: readonly { role: string }[],
+  keepBudget: number,
+  estimateAt: (index: number) => Promise<number>
+): Promise<number | null> {
+  let acc = 0
+  let keepStart: number | null = null
+  for (let i = rows.length - 1; i >= 0; i--) {
+    acc += await estimateAt(i)
+    if (acc > keepBudget) break
+    if (rows[i].role === 'user') keepStart = i
+  }
+  if (keepStart === null) {
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i].role === 'user') {
+        keepStart = i
+        break
+      }
+    }
+  }
+  if (keepStart === null || keepStart === 0) return null
+  return keepStart
+}
