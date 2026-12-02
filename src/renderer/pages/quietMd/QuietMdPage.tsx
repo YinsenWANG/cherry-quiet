@@ -1,7 +1,7 @@
 import type { FC } from 'react'
 import { useTranslation } from 'react-i18next'
 
-const QUIET_MD_IFRAME_SRC = 'cherry-quiet://app/?lib=zh'
+const QUIET_MD_IFRAME_SRC = 'cherry-quiet://app/'   // 不指定 ?lib，用 quiet.md 默认库名 han-meimei（与随包示例库一致）
 
 const QuietMdPage: FC = () => {
   const { t } = useTranslation()
