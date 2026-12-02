@@ -95,4 +95,55 @@ describe('QuietProtocolService', () => {
     const symlink = await handleQuietProtocolRequest(new Request('cherry-quiet://app/escape-link.txt'), bundleRoot)
     expect(symlink.status).toBe(403)
   })
+
+  it('dynamically packs a real disk library for live-library.qmdb and excludes internal transient files and symlink escapes', async () => {
+    const liveDir = path.join(tempDir, 'live-lib')
+    fs.mkdirSync(path.join(liveDir, '.quiet/meta/dev-1'), { recursive: true })
+    fs.mkdirSync(path.join(liveDir, '.quiet/local'), { recursive: true })
+    fs.mkdirSync(path.join(liveDir, '.quiet/host-ops'), { recursive: true })
+    fs.writeFileSync(path.join(liveDir, '.quiet/format.json'), '{"format":6,"id":"lib-1"}')
+    fs.writeFileSync(path.join(liveDir, '.quiet/meta/dev-1/1.json'), '{"v":1,"items":{}}')
+    fs.writeFileSync(path.join(liveDir, '.quiet/local/state.json'), '{}')
+    fs.writeFileSync(path.join(liveDir, '.quiet/host-ops/op-1.json'), '{}')
+    fs.writeFileSync(path.join(liveDir, 'note.md'), 'Hello live library\n')
+    fs.symlinkSync(outsideFile, path.join(liveDir, 'leak.md'))
+
+    const res = await handleQuietProtocolRequest(
+      new Request('cherry-quiet://app/live-library.qmdb?t=123'),
+      bundleRoot,
+      liveDir
+    )
+    expect(res.status).toBe(200)
+    expect(res.headers.get('Content-Type')).toBe('application/octet-stream')
+    expect(res.headers.get('Cache-Control')).toBe('no-store')
+
+    const buf = Buffer.from(await res.arrayBuffer())
+    const files = new Map<string, string>()
+    let off = 0
+    while (off < buf.length) {
+      const pathLen = buf.readUInt32LE(off)
+      off += 4
+      const rel = buf.subarray(off, off + pathLen).toString('utf8')
+      off += pathLen
+      const dataLen = buf.readUInt32LE(off)
+      off += 4
+      const data = buf.subarray(off, off + dataLen).toString('utf8')
+      off += dataLen
+      files.set(rel, data)
+    }
+
+    expect(files.get('note.md')).toBe('Hello live library\n')
+    expect(files.get('.quiet/format.json')).toBe('{"format":6,"id":"lib-1"}')
+    expect(files.get('.quiet/meta/dev-1/1.json')).toBe('{"v":1,"items":{}}')
+    expect(files.has('.quiet/local/state.json')).toBe(false)
+    expect(files.has('.quiet/host-ops/op-1.json')).toBe(false)
+    expect(files.has('leak.md')).toBe(false)
+
+    const missing = await handleQuietProtocolRequest(
+      new Request('cherry-quiet://app/live-library.qmdb'),
+      bundleRoot,
+      path.join(tempDir, 'does-not-exist')
+    )
+    expect(missing.status).toBe(404)
+  })
 })

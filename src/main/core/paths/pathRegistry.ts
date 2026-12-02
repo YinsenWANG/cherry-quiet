@@ -61,6 +61,7 @@ export function buildPathRegistry() {
   // `resources/` inside asar (bundled assets) — distinct from appExtraResources
   const appRootResources = path.join(app.getAppPath(), 'resources')
   const voiceHelperFilename = process.platform === 'win32' ? 'cherry-system-speech.exe' : 'cherry-system-speech'
+  const quietSidecarFilename = process.platform === 'win32' ? 'quiet-sidecar.exe' : 'quiet-sidecar'
 
   return Object.freeze({
     // -- A. cherry.* — CHERRY_HOME infrastructure --
@@ -110,6 +111,9 @@ export function buildPathRegistry() {
     'feature.quiet_md.web_bundle': app.isPackaged
       ? path.join(appExtraResources, 'quiet-md-web')
       : path.join(appRootResources, 'quiet-md-web'),
+    'feature.quiet_md.sidecar_file': app.isPackaged
+      ? path.join(appExtraResources, 'quiet-md-bin', quietSidecarFilename)
+      : path.join(appRootResources, 'quiet-md-bin', quietSidecarFilename),
 
     'feature.external_app.native_file': path.join(
       appRootResources,
@@ -539,6 +543,7 @@ const NO_ENSURE = [
   'app.extra_resources',
   'feature.voice.helper_file',
   'feature.quiet_md.web_bundle',
+  'feature.quiet_md.sidecar_file',
   'feature.external_app.native_file',
   'app.root.resources',
   'app.root.resources.scripts',

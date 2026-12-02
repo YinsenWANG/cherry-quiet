@@ -24,6 +24,14 @@ const logger = loggerService.withContext('LegacyUpgradeGate')
 
 export async function runLegacyUpgradeGate(): Promise<'handled' | 'skipped'> {
   try {
+    // 这是 fork 版本（Cherry Quiet），不继承官方 Cherry Studio 的 v1 数据。
+    // 官方 v1 配置 ~/.cherrystudio/config/config.json 里存着 appDataPath，
+    // 若那个目录在本机不存在，启动时会直接抛 Data directory unavailable 并挡住应用。
+    // 我们用独立的 bundle id 和 userData，没有继承的必要。
+    if (app.getName() !== 'Cherry Studio') {
+      logger.info('Skipping legacy upgrade gate: fork build, no v1 data to inherit')
+      return 'skipped'
+    }
     if (app.isPackaged && process.platform === 'win32' && isPortable) {
       const executable = application.getPath('app.portable_executable')
       if (

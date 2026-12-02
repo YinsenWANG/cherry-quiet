@@ -94,6 +94,7 @@ import { ProxyService } from '@main/services/proxy/ProxyService'
 import { PythonService } from '@main/services/PythonService'
 import { QuickAssistantService } from '@main/services/QuickAssistantService'
 import { QuietProtocolService } from '@main/services/quietProtocol'
+import { QuietSidecarService } from '@main/services/quietSidecar'
 import { AttachmentPresenceService, RemoteAccessService } from '@main/services/remoteAccess'
 import { RuntimeQuitConfirmationService } from '@main/services/RuntimeQuitConfirmationService'
 import { SandboxService } from '@main/services/SandboxService'
@@ -191,6 +192,7 @@ export const services = {
   ProtocolService,
   MediaProtocolService,
   QuietProtocolService,
+  QuietSidecarService,
   ScreenshotOverlayService,
   ScreenshotChatService,
   ProxyService,

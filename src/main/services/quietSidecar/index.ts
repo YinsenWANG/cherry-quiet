@@ -1,0 +1,28 @@
+export { defaultQuietLibraryDir, ensureQuietLibraryDir, resolveQuietLibraryDir } from './libraryPath'
+export {
+  DEFAULT_GRACEFUL_SHUTDOWN_MS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  QuietSidecarClient,
+  type QuietSidecarClientOptions,
+  type QuietSidecarCreateFolderInput,
+  type QuietSidecarCreateFolderResult,
+  type QuietSidecarDeleteInput,
+  type QuietSidecarDeleteResult,
+  type QuietSidecarDuplicateCompletedItem,
+  type QuietSidecarDuplicateInput,
+  type QuietSidecarDuplicateResult,
+  QuietSidecarError,
+  type QuietSidecarImportAssetInput,
+  type QuietSidecarImportAssetResult,
+  type QuietSidecarMoveInput,
+  type QuietSidecarReadDocInput,
+  type QuietSidecarReadDocResult,
+  type QuietSidecarRecoverItem,
+  type QuietSidecarRecoverResult,
+  type QuietSidecarRenameInput,
+  type QuietSidecarSaveDocInput,
+  type QuietSidecarSaveDocResult,
+  QuietSidecarService,
+  type QuietSidecarStatus,
+  type QuietSidecarTreeMutationResult
+} from './QuietSidecarService'

@@ -1,0 +1,1507 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 5dd995a..6f98d33 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -75,7 +75,7 @@ futures = "0.3"
+ uuid = { version = "1.28.0", features = ["v4", "js"] }
+ sys-locale = { version = "0.3.2", features = ["js"] }
+ wasm-bindgen = "0.2"
+-web-sys = { version = "0.3", features = ["Window", "Navigator", "Location", "Document", "Element", "Request", "Response", "Url", "UrlSearchParams"] }
++web-sys = { version = "0.3", features = ["Window", "Navigator", "Location", "Document", "Element", "Event", "EventTarget", "MessageEvent", "Request", "Response", "Url", "UrlSearchParams"] }
+ js-sys = "0.3"
+ wasm-bindgen-futures = "0.4"
+ 
+diff --git a/crates/core/src/meta.rs b/crates/core/src/meta.rs
+index e993287..b1656ec 100644
+--- a/crates/core/src/meta.rs
++++ b/crates/core/src/meta.rs
+@@ -587,6 +587,29 @@ pub(super) fn load(root: &Path, me: &str, warnings: &mut Vec<String>) -> Merged
+     merged
+ }
+ 
++/// Read one merged field of `_root` without scanning unrelated shards or writing anything.
++pub(super) fn read_root_field(root: &Path, field: &str) -> Option<Value> {
++    let target = shard_of(FOLDER_ITEM);
++    let mut merged = Merged::default();
++    let mut warnings = vec![];
++    let (files, dirs) = listing(root);
++    for (rel, p) in files {
++        match kind_of(&rel) {
++            Kind::Shard(Some(n)) if n == target => read_shard(root, "", &rel, &mut merged, &mut warnings),
++            Kind::Whole => {
++                let stem = rel.trim_end_matches(".json").to_string();
++                if dirs.contains(&stem) { continue }
++                if let Some(f) = crate::vfs::read(&p).ok().and_then(|b| serde_json::from_slice::<DeviceFile>(&b).ok()) {
++                    let dev = if f.device.id.is_empty() { stem } else { f.device.id.clone() };
++                    if !dirs.contains(&dev) { merged.take(&rel, &dev, f.items); }
++                }
++            }
++            _ => {}
++        }
++    }
++    merged.get(FOLDER_ITEM, field).cloned()
++}
++
+ /// Shard `rel` (`<id>/<nn>.json`) into `merged` as its device's.
+ fn read_shard(root: &Path, me: &str, rel: &str, merged: &mut Merged, warnings: &mut Vec<String>) {
+     let p = dir(root).join(rel);
+diff --git a/crates/core/src/store.rs b/crates/core/src/store.rs
+index 570383a..7a44def 100644
+--- a/crates/core/src/store.rs
++++ b/crates/core/src/store.rs
+@@ -3066,11 +3066,28 @@ impl Store {
+     /// Release a closed editor's conflict-detection baseline, after its last window saved.
+     pub fn forget_loaded(&self, id: &str) { self.loaded.borrow_mut().remove(id); }
+ 
++    /// Serialize a document as `save` would write it, without mutating VFS or index.
++    pub fn serialize_for_save(&self, id: &str, doc: &Document) -> Result<String> {
++        let disk = if self.is_markdown(id) || self.loaded.borrow().contains_key(id) {
++            crate::vfs::read_to_string(self.path(id)).ok()
++        } else {
++            None
++        };
++        Ok(self.serialize_doc(id, doc, disk.as_deref()))
++    }
++
+     pub fn save(&mut self, id: &str, doc: &Document) -> Result<Meta> {
+         let _lock = self.begin_write()?;
+         self.save_now(id, doc)
+     }
+ 
++    /// `save` with an explicit snapshot timestamp (ms), for callers needing deterministic
++    /// interval evaluation while keeping identical snapshot logic to [`Self::save`].
++    pub fn save_at(&mut self, id: &str, doc: &Document, snapshot_ms: u64) -> Result<Meta> {
++        let _lock = self.begin_write()?;
++        self.save_in_at(id, doc, None, snapshot_ms)
++    }
++
+     /// A move rewrote the links to files in `id`'s file (`relocate`) while an
+     /// editor held them as they were, and nothing else changed: take the file
+     /// as the editor's baseline, and give each link as it was → as it is now,
+@@ -3104,7 +3121,7 @@ impl Store {
+         let _lock = self.begin_write()?;
+         if !self.is_markdown(id) { return self.save_now(id, doc) }
+         let disk = self.read_doc_text(id)?;
+-        self.write_doc_against(id, doc, Some(disk), true)
++        self.write_doc_against(id, doc, Some(disk), true, crate::time::now_ms())
+     }
+ 
+     /// `save_editor` for the window's thread: the text is written, but a file
+@@ -3152,6 +3169,10 @@ impl Store {
+ 
+     /// `save_now`, a new id going into folder `parent`.
+     fn save_in(&mut self, id: &str, doc: &Document, parent: Option<&str>) -> Result<Meta> {
++        self.save_in_at(id, doc, parent, crate::time::now_ms())
++    }
++
++    fn save_in_at(&mut self, id: &str, doc: &Document, parent: Option<&str>, snapshot_ms: u64) -> Result<Meta> {
+         let new = !self.index.contains_key(id);
+         if new {
+             let t = now();
+@@ -3160,12 +3181,12 @@ impl Store {
+             self.index.insert(id.to_string(), Meta { created: t, modified: t, rel, ..Default::default() });
+             if !dir.is_empty() { derive_tree(&mut self.index); }
+         }
+-        let r = self.write_doc(id, doc);
++        let r = self.write_doc_at(id, doc, snapshot_ms);
+         if r.is_err() && new { self.index.remove(id); }
+         r
+     }
+ 
+-    fn write_doc(&mut self, id: &str, doc: &Document) -> Result<Meta> {
++    fn write_doc_at(&mut self, id: &str, doc: &Document, snapshot_ms: u64) -> Result<Meta> {
+         // A 数据表 writes its own file as it is edited; saving its page only follows the title.
+         if self.kind(id) == DocKind::Table {
+             let title = doc.title.text.trim().to_string();
+@@ -3178,10 +3199,10 @@ impl Store {
+             return Ok(m);
+         }
+         let disk = if self.is_markdown(id) || self.loaded.borrow().contains_key(id) { crate::vfs::read_to_string(self.path(id)).ok() } else { None };
+-        self.write_doc_against(id, doc, disk, false)
++        self.write_doc_against(id, doc, disk, false, snapshot_ms)
+     }
+ 
+-    fn write_doc_against(&mut self, id: &str, doc: &Document, disk: Option<String>, overwrite: bool) -> Result<Meta> {
++    fn write_doc_against(&mut self, id: &str, doc: &Document, disk: Option<String>, overwrite: bool, snapshot_ms: u64) -> Result<Meta> {
+         let (xml, copies) = self.serialize_with_copies(id, doc, disk.as_deref());
+         if !overwrite && let Some(previous) = self.loaded.borrow().get(id) {
+             let disk = disk.as_deref().ok_or_else(|| anyhow::anyhow!("文档文件已不在原处，可能已被移动或删除"))?;
+@@ -3212,7 +3233,7 @@ impl Store {
+             {
+                 let ext = if self.is_markdown(id) { "md" } else { "xml" };
+                 let limit = self.settings().history_limit();
+-                if let Err(e) = crate::versions::snapshot(&self.history_base(), id, ext, previous, crate::time::now_ms(), limit, false) {
++                if let Err(e) = crate::versions::snapshot(&self.history_base(), id, ext, previous, snapshot_ms, limit, false) {
+                     self.warnings.push(format!("保存版本历史失败：{e}"));
+                 }
+             }
+@@ -3962,6 +3983,17 @@ impl Store {
+         s
+     }
+ 
++    /// Read a library's configured `history_limit` (clamped to `MIN_LIMIT..=MAX_LIMIT`)
++    /// without acquiring any write lock or scanning document files.
++    pub fn history_limit_in(top_dir: &Path) -> u32 {
++        if meta::dir(top_dir).fs_is_dir() {
++            let n = meta::read_root_field(top_dir, "history_limit").and_then(|v| v.as_u64()).map(|n| n as u32);
++            return crate::versions::clamp_limit(n.unwrap_or(crate::versions::DEFAULT_LIMIT));
++        }
++        let s: Settings = reread(&top_dir.join(INTERNAL).join("settings.json")).unwrap_or_default();
++        s.history_limit()
++    }
++
+     pub fn save_settings(&self, s: &Settings) -> Result<()> {
+         if self.flat { return write_atomic(&self.internal().join("settings.json"), &serde_json::to_vec_pretty(s)?); }
+         let mut local = self.read_local();
+@@ -4066,6 +4098,788 @@ impl Store {
+         }
+         self.save_index()
+     }
++
++    pub fn rel_of(&self, id: &str) -> Option<&str> {
++        self.index.get(id).map(|m| m.rel.as_str())
++    }
++
++    pub fn is_folder(&self, id: &str) -> bool {
++        self.index.get(id).is_some_and(|m| m.folder.is_some())
++    }
++
++    pub fn parent_of(&self, id: &str) -> Option<&str> {
++        self.index.get(id).and_then(|m| m.parent.as_deref())
++    }
++
++    pub fn is_local(&self, id: &str) -> bool {
++        self.index.get(id).is_some_and(Meta::local)
++    }
++
++    pub fn trash_path_of(&self, id: &str) -> PathBuf {
++        self.trash_path(id)
++    }
++
++    /// Collect `(id, rel, is_folder, kind)` for `id` and, if it is a folder, all non-local descendants.
++    pub fn collect_subtree(&self, id: &str) -> Vec<(String, String, bool, DocKind)> {
++        let Some(root) = self.index.get(id) else { return vec![] };
++        let mut out = vec![(id.to_string(), root.rel.clone(), root.folder.is_some(), root.kind)];
++        if root.folder.is_some() && !root.rel.is_empty() {
++            let prefix = format!("{}/", root.rel);
++            let mut kids: Vec<(String, String, bool, DocKind)> = self.index.iter()
++                .filter(|(_, m)| !m.local() && m.rel.starts_with(&prefix))
++                .map(|(k, m)| (k.clone(), m.rel.clone(), m.folder.is_some(), m.kind))
++                .collect();
++            kids.sort_by(|a, b| a.1.cmp(&b.1));
++            out.extend(kids);
++        }
++        out
++    }
++
++    /// Strictly read-only scan for any `.sqlite` / `DocKind::Table` files that are either
++    /// inside `affected_rels`/`affected_dirs` or contain a 笔记 cell referencing one of them.
++    #[cfg(not(target_family = "wasm"))]
++    pub fn find_table_references(&self, affected_rels: &[String], affected_dirs: &[String]) -> Result<Vec<(String, String)>> {
++        fn rel_affected(rel: &str, affected_rels: &[String], affected_dirs: &[String]) -> bool {
++            if affected_rels.iter().any(|r| r == rel) {
++                return true;
++            }
++            affected_dirs.iter().any(|d| !d.is_empty() && (rel == d || rel.starts_with(&format!("{d}/"))))
++        }
++
++        let mut table_rels: Vec<String> = self.index.values()
++            .filter(|m| !m.local() && m.folder.is_none() && (m.kind == DocKind::Table || m.rel.to_ascii_lowercase().ends_with(".sqlite")))
++            .map(|m| m.rel.clone())
++            .collect();
++
++        // Also walk the library on disk (skipping hidden dirs & symlinks) so unindexed .sqlite files are caught.
++        fn walk_sqlite(root: &Path, rel: &str, out: &mut Vec<String>) {
++            let dir = if rel.is_empty() { root.to_path_buf() } else { root.join(rel) };
++            let Ok(rd) = std::fs::read_dir(&dir) else { return };
++            for entry in rd.flatten() {
++                let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
++                if name.starts_with('.') { continue; }
++                let Ok(ft) = entry.file_type() else { continue };
++                if ft.is_symlink() { continue; }
++                let child = join_rel(rel, &name);
++                if ft.is_dir() {
++                    walk_sqlite(root, &child, out);
++                } else if ft.is_file() && name.to_ascii_lowercase().ends_with(".sqlite") {
++                    out.push(child);
++                }
++            }
++        }
++        walk_sqlite(&self.top_dir, "", &mut table_rels);
++        table_rels.sort();
++        table_rels.dedup();
++
++        let mut hits = vec![];
++        for table_rel in table_rels {
++            if rel_affected(&table_rel, affected_rels, affected_dirs) {
++                hits.push((table_rel.clone(), table_rel));
++                continue;
++            }
++            let abs = self.abs(&table_rel);
++            if !abs.is_file() {
++                continue;
++            }
++            let refs = crate::table::sqlite::read_note_refs(&abs)?;
++            let from_dir = parent_rel(&table_rel);
++            for href in refs {
++                let resolved = layout::resolve(from_dir, &href)
++                    .or_else(|| layout::link_path(from_dir, &href));
++                if let Some(target) = resolved {
++                    if rel_affected(&target, affected_rels, affected_dirs) {
++                        hits.push((table_rel.clone(), href));
++                    }
++                }
++            }
++        }
++        Ok(hits)
++    }
++
++    /// Staged Phase 1 of an atomic rename/move: rename files/folders on disk and update the library index,
++    /// without rewriting links in other documents or touching SQLite tables.
++    /// Returns `(file_moves, dir_moves)` of `(old_rel, new_rel)` for Phase 2 (`rewrite_links_for_moves`).
++    pub fn relocate_files_only(&mut self, moves: &[(String, String)]) -> Result<(Vec<(String, String)>, Vec<(String, String)>)> {
++        anyhow::ensure!(!self.flat, "旧格式的文档库没有真实文件夹");
++        let _lock = self.begin_write()?;
++        let left: Vec<String> = moves.iter().filter_map(|(id, _)| self.index.get(id)?.parent.clone()).collect();
++        let mut new_rel: HashMap<String, String> = HashMap::new();
++        let mut file_moves: Vec<(String, String)> = vec![];
++        let mut dir_moves: Vec<(String, String)> = vec![];
++
++        for (id, to) in moves {
++            let m = self.index.get(id).ok_or_else(|| anyhow::anyhow!("文档或文件夹不存在"))?;
++            anyhow::ensure!(!m.local(), "单独打开的文件只能复制进文件夹");
++            if m.folder.is_some() {
++                anyhow::ensure!(*to != m.rel && !to.starts_with(&format!("{}/", m.rel)), "不能移动到自身或后代文件夹中");
++                let prefix = format!("{}/", m.rel);
++                for (k, c) in &self.index {
++                    if let Some(rest) = c.rel.strip_prefix(&prefix) && !c.local() {
++                        let dest_child = format!("{to}/{rest}");
++                        if c.folder.is_some() {
++                            dir_moves.push((c.rel.clone(), dest_child.clone()));
++                        } else {
++                            file_moves.push((c.rel.clone(), dest_child.clone()));
++                        }
++                        new_rel.insert(k.clone(), dest_child);
++                    }
++                }
++                dir_moves.push((m.rel.clone(), to.clone()));
++            } else {
++                file_moves.push((m.rel.clone(), to.clone()));
++            }
++            new_rel.insert(id.clone(), to.clone());
++        }
++
++        let mut done: Vec<(PathBuf, PathBuf)> = vec![];
++        let mut synced_dirs: Vec<PathBuf> = vec![];
++        for (id, to) in moves {
++            let from = self.abs(&self.index[id].rel);
++            let dest = self.abs(to);
++            let r = (|| -> Result<()> {
++                if let Some(p) = dest.parent() { crate::vfs::create_dir_all(p)?; }
++                let same = from.to_string_lossy().to_lowercase() == dest.to_string_lossy().to_lowercase();
++                anyhow::ensure!(same || dest.fs_symlink_metadata().is_err(), "已存在同名文件：{to}");
++                crate::vfs::rename(&from, &dest)?;
++                Ok(())
++            })();
++            if let Err(e) = r {
++                for (a, b) in done.iter().rev() { let _ = crate::vfs::rename(b, a); }
++                return Err(e);
++            }
++            if let Some(p) = from.parent() && !synced_dirs.iter().any(|d| d == p) { synced_dirs.push(p.to_path_buf()); }
++            if let Some(p) = dest.parent() && !synced_dirs.iter().any(|d| d == p) { synced_dirs.push(p.to_path_buf()); }
++            done.push((from, dest));
++        }
++
++        #[cfg(unix)]
++        for dir in &synced_dirs {
++            if let Ok(f) = crate::vfs::File::open(dir) { let _ = f.sync_all(); }
++        }
++        #[cfg(not(unix))]
++        drop(synced_dirs);
++
++        for (k, rel) in &new_rel {
++            if let Some(m) = self.index.get_mut(k) {
++                m.rel = rel.clone();
++                m.modified = now();
++            }
++        }
++        self.foreign = std::mem::take(&mut self.foreign).into_iter()
++            .map(|(k, a)| (dir_moves.iter().find_map(|(p, to)| k.strip_prefix(&format!("{p}/")).map(|rest| format!("{to}/{rest}"))).unwrap_or(k), a))
++            .collect();
++        derive_tree(&mut self.index);
++        self.parsed.clear();
++        self.keep_emptied(left);
++        self.save_index()?;
++        file_moves.sort();
++        dir_moves.sort();
++        Ok((file_moves, dir_moves))
++    }
++
++    /// Update `<title>` inside a DocxXML (`.xml`) document without renaming its file.
++    pub fn update_xml_title(&mut self, id: &str, title: &str) -> Result<()> {
++        let _lock = self.begin_write()?;
++        let Some(m) = self.index.get(id) else { anyhow::bail!("文档不存在") };
++        if m.folder.is_some() || m.markdown || !m.kind.is_doc() {
++            return Ok(());
++        }
++        let path = self.path(id);
++        let text = crate::vfs::read_to_string(&path)?;
++        let mut doc = docxml::parse(&text)?;
++        if doc.title.text.trim() == title.trim() {
++            return Ok(());
++        }
++        doc.title = crate::model::RichText::plain(title);
++        let out = docxml::serialize(&doc);
++        write_atomic(&path, out.as_bytes())?;
++        self.parsed.remove(id);
++        Ok(())
++    }
++
++    /// Staged Phase 2 of an atomic rename/move (also safe to re-run during crash recovery from `files_moved`):
++    /// Rewrites DocxXML `@mention` inline links, Markdown `[[wiki]]` links, plain relative file links,
++    /// and non-`.assets` sources across all documents using `fdl_core`'s AST & path utilities.
++    /// Never writes SQLite tables. Returns relative paths of all documents modified on disk.
++    pub fn rewrite_links_for_moves(
++        &mut self,
++        file_moves: &[(String, String)],
++        dir_moves: &[(String, String)],
++    ) -> Result<Vec<String>> {
++        anyhow::ensure!(!self.flat, "旧格式的文档库没有真实文件夹");
++        let _lock = self.begin_write()?;
++        if file_moves.is_empty() && dir_moves.is_empty() {
++            return Ok(vec![]);
++        }
++
++        let old_to_new: HashMap<&str, &str> = file_moves.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
++        let new_to_old: HashMap<&str, &str> = file_moves.iter().map(|(a, b)| (b.as_str(), a.as_str())).collect();
++        let moved = |p: &str| -> Option<String> {
++            if let Some(&to) = old_to_new.get(p) {
++                return Some(to.to_string());
++            }
++            for (old_d, new_d) in dir_moves {
++                if let Some(rest) = p.strip_prefix(&format!("{old_d}/")) {
++                    return Some(format!("{new_d}/{rest}"));
++                }
++                if p.trim_end_matches('/') == old_d.as_str() {
++                    return Some(if p.ends_with('/') { format!("{new_d}/") } else { new_d.clone() });
++                }
++            }
++            None
++        };
++
++        let live_rels: HashSet<String> = self.index.values()
++            .filter(|m| !m.local() && m.folder.is_none())
++            .map(|m| m.rel.clone())
++            .collect();
++
++        fn strip_doc_ext(rel: &str) -> &str {
++            let name = base_name(rel);
++            let stem = stem_of(name);
++            let dir = parent_rel(rel);
++            if dir.is_empty() { stem } else { &rel[..dir.len() + 1 + stem.len()] }
++        }
++
++        fn rewrite_wiki_in_doc(
++            doc: &mut Document,
++            was_dir: &str,
++            file_moves: &[(String, String)],
++            live_rels: &HashSet<String>,
++        ) -> bool {
++            fn match_wiki_target<'a>(
++                page: &str,
++                was_dir: &str,
++                file_moves: &'a [(String, String)],
++                live_rels: &HashSet<String>,
++            ) -> Option<(&'a str, &'a str)> {
++                let norm = page.trim().trim_start_matches("./").trim_start_matches('/');
++                if norm.is_empty() {
++                    return None;
++                }
++                let norm_low = norm.to_ascii_lowercase();
++                let resolved_exact = layout::resolve(was_dir, norm);
++                let resolved_md = layout::resolve(was_dir, &format!("{norm}.md"));
++                let resolved_xml = layout::resolve(was_dir, &format!("{norm}.xml"));
++
++                for (old_rel, new_rel) in file_moves {
++                    let old_no_ext = strip_doc_ext(old_rel);
++                    if norm.eq_ignore_ascii_case(old_rel)
++                        || norm.eq_ignore_ascii_case(old_no_ext)
++                        || resolved_exact.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(old_rel))
++                        || resolved_md.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(old_rel))
++                        || resolved_xml.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(old_rel))
++                    {
++                        return Some((old_rel.as_str(), new_rel.as_str()));
++                    }
++                    // Bare stem wiki link `[[Plan]]` -> matches when no other live doc (besides `new_rel`) uses that stem.
++                    if !norm.contains('/') && !norm.contains('\\') {
++                        let old_stem = stem_of(base_name(old_rel));
++                        if norm_low == old_stem.to_ascii_lowercase() {
++                            let other_uses_stem = live_rels.iter().any(|r| {
++                                r != new_rel && stem_of(base_name(r)).eq_ignore_ascii_case(old_stem)
++                            });
++                            if !other_uses_stem {
++                                return Some((old_rel.as_str(), new_rel.as_str()));
++                            }
++                        }
++                    }
++                }
++                None
++            }
++
++            fn walk_blocks(
++                blocks: &mut [crate::model::Block],
++                was_dir: &str,
++                file_moves: &[(String, String)],
++                live_rels: &HashSet<String>,
++                changed: &mut bool,
++            ) {
++                for b in blocks {
++                    if b.text.runs.iter().any(|r| r.marks.link.as_deref().is_some_and(|l| l.starts_with("quiet-wiki:"))) {
++                        let mut out = crate::model::RichText::default();
++                        for (r, m) in b.text.spans() {
++                            let seg = &b.text.text[r];
++                            let mut m = m.clone();
++                            let mut new_seg: Option<String> = None;
++                            if let Some(raw) = m.link.as_deref().and_then(|l| l.strip_prefix("quiet-wiki:")).map(str::to_string) {
++                                let (before_pipe, alias_opt) = match raw.split_once('|') {
++                                    Some((a, b)) => (a, Some(b)),
++                                    None => (raw.as_str(), None),
++                                };
++                                let (page_part, anchor_opt) = match before_pipe.split_once('#') {
++                                    Some((a, b)) => (a, Some(b)),
++                                    None => (before_pipe, None),
++                                };
++                                let (wiki_page, _) = crate::markdown::wiki_parts(&raw);
++                                let lookup = if !wiki_page.is_empty() { wiki_page } else { page_part.trim() };
++                                if let Some((_old_rel, new_rel)) = match_wiki_target(lookup, was_dir, file_moves, live_rels) {
++                                    let has_ext = Path::new(lookup).extension().is_some_and(|e| {
++                                        let s = e.to_string_lossy();
++                                        s.eq_ignore_ascii_case("md") || s.eq_ignore_ascii_case("xml")
++                                    });
++                                    let new_page = if has_ext { new_rel } else { strip_doc_ext(new_rel) };
++                                    let new_before_pipe = match anchor_opt {
++                                        Some(a) => format!("{new_page}#{a}"),
++                                        None => new_page.to_string(),
++                                    };
++                                    let new_raw = match alias_opt {
++                                        Some(alias) => format!("{new_before_pipe}|{alias}"),
++                                        None => new_before_pipe.clone(),
++                                    };
++                                    if new_raw != raw {
++                                        m.link = Some(format!("quiet-wiki:{new_raw}"));
++                                        if alias_opt.is_none() && seg == before_pipe {
++                                            new_seg = Some(new_before_pipe);
++                                        }
++                                        *changed = true;
++                                    }
++                                }
++                            }
++                            out.push(new_seg.as_deref().unwrap_or(seg), m);
++                        }
++                        b.text = out;
++                    }
++                    walk_blocks(&mut b.children, was_dir, file_moves, live_rels, changed);
++                    if let crate::model::BlockKind::Table(t) = &mut b.kind {
++                        for row in &mut t.rows {
++                            for cell in row {
++                                walk_blocks(&mut cell.blocks, was_dir, file_moves, live_rels, changed);
++                            }
++                        }
++                    }
++                }
++            }
++
++            let mut changed = false;
++            walk_blocks(&mut doc.blocks, was_dir, file_moves, live_rels, &mut changed);
++            changed
++        }
++
++        let mut doc_ids: Vec<String> = self.index.iter()
++            .filter(|(_, m)| m.folder.is_none() && !m.local() && m.kind.is_doc() && m.kind != DocKind::Board)
++            .map(|(k, _)| k.clone())
++            .collect();
++        doc_ids.sort();
++
++        let mut synced: Vec<PathBuf> = vec![];
++        let mut rewritten_rels: Vec<String> = vec![];
++
++        for k in doc_ids {
++            let cur_rel = self.index[&k].rel.clone();
++            let was_rel = new_to_old.get(cur_rel.as_str()).copied().unwrap_or(cur_rel.as_str());
++            let was_dir = parent_rel(was_rel).to_string();
++            let now_dir = parent_rel(&cur_rel).to_string();
++            let markdown = self.is_markdown(&k);
++            let path = self.path(&k);
++            let Ok(text) = crate::vfs::read_to_string(&path) else { continue };
++
++            let mut doc = if markdown {
++                match self.parse_doc(&k, &text) {
++                    Ok(d) => d,
++                    Err(_) => continue,
++                }
++            } else {
++                match docxml::parse(&text) {
++                    Ok(mut d) => {
++                        self.sources_here(&k, &mut d, false);
++                        d
++                    }
++                    Err(_) => continue,
++                }
++            };
++
++            let mut changed = false;
++
++            // 1. Plain relative file links (both DocxXML <a> and Markdown [text](rel)).
++            let relinked = doc.map_links(&mut |h| {
++                // Idempotency guard for moved docs: if href already points to a valid live file from now_dir, do not double-rebase.
++                if was_dir != now_dir {
++                    if let Some(cur_target) = layout::link_path(&now_dir, h) {
++                        if live_rels.contains(&cur_target) && moved(&cur_target).is_none() {
++                            return None;
++                        }
++                    }
++                }
++                layout::rebase_link(&was_dir, &now_dir, h, &moved)
++            });
++            changed |= relinked;
++
++            // 2. DocxXML @mention inline links (<inline type="doc" href="...">Title</inline>).
++            if !markdown {
++                let mut mentioned = false;
++                layout::each_inline(&mut doc, &mut |i| {
++                    let Some(l) = i.doc_link().cloned() else { return };
++                    let Some(href) = docxml::doc_link_href(&i.xml) else { return };
++                    if was_dir != now_dir {
++                        if let Some(cur_target) = layout::resolve(&now_dir, &href) {
++                            if live_rels.contains(&cur_target) && moved(&cur_target).is_none() {
++                                return;
++                            }
++                        }
++                    }
++                    let Some(resolved) = layout::resolve(&was_dir, &href) else { return };
++                    let target_after = moved(&resolved).unwrap_or(resolved);
++                    let new_href = layout::relative(&now_dir, &target_after);
++                    if new_href != href {
++                        i.xml = docxml::doc_link_href_xml(&new_href, &l.title);
++                        mentioned = true;
++                    }
++                });
++                changed |= mentioned;
++            } else {
++                // 3. Markdown [[wiki]] links (quiet-wiki:...).
++                changed |= rewrite_wiki_in_doc(&mut doc, &was_dir, file_moves, &live_rels);
++            }
++
++            // 4. Non-.assets pictures / attachments relative to the file.
++            let (from_abs, to_abs, mut resourced) = (self.abs(&was_dir), self.abs(&now_dir), false);
++            doc.map_sources(|src| {
++                let at = Path::new(src);
++                if !at.fs_is_absolute() { return None }
++                let new = crate::paths::portable_in(at, &self.top_dir).and_then(|rel| moved(&rel)).map(|rel| self.abs(&rel));
++                resourced |= if markdown {
++                    crate::paths::portable(at, &from_abs) != crate::paths::portable(new.as_deref().unwrap_or(at), &to_abs)
++                } else {
++                    new.is_some()
++                };
++                new.map(|p| p.to_string_lossy().into_owned())
++            });
++            changed |= resourced;
++
++            if !changed {
++                continue;
++            }
++
++            let out = self.serialize_doc(&k, &doc, markdown.then_some(text.as_str()));
++            if out == text {
++                continue;
++            }
++            write_atomic_then(&path, out.as_bytes(), false)?;
++            if let Some(dir) = path.parent() && !synced.iter().any(|d| d == dir) {
++                synced.push(dir.to_path_buf());
++            }
++            self.parsed.remove(&k);
++            rewritten_rels.push(cur_rel);
++        }
++
++        #[cfg(unix)]
++        for dir in &synced {
++            crate::vfs::File::open(dir).and_then(|f| f.sync_all())?;
++        }
++        #[cfg(not(unix))]
++        drop(synced);
++
++        Ok(rewritten_rels)
++    }
++
++    /// Rewrite internal links inside duplicated documents (`copied_files`: `(old_rel, new_rel)`,
++    /// `copied_dirs`: `(old_dir_rel, new_dir_rel)`) so links between copied items point to their
++    /// copies while links to items outside the copied subtree stay pointing at the originals
++    /// (rebased if the copy moved to a different folder depth).
++    /// Only modifies documents listed as targets in `copied_files`; never touches source documents
++    /// or SQLite tables. Idempotent and safe to re-run during crash recovery.
++    pub fn rewrite_links_for_copies(
++        &mut self,
++        copied_files: &[(String, String)],
++        copied_dirs: &[(String, String)],
++    ) -> Result<Vec<String>> {
++        anyhow::ensure!(!self.flat, "旧格式的文档库没有真实文件夹");
++        let _lock = self.begin_write()?;
++        if copied_files.is_empty() && copied_dirs.is_empty() {
++            return Ok(vec![]);
++        }
++
++        let old_to_new: HashMap<&str, &str> = copied_files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
++        let new_rels_set: HashSet<&str> = copied_files.iter().map(|(_, b)| b.as_str()).collect();
++        let copied_target = |p: &str| -> Option<String> {
++            if let Some(&to) = old_to_new.get(p) {
++                return Some(to.to_string());
++            }
++            for (old_d, new_d) in copied_dirs {
++                if let Some(rest) = p.strip_prefix(&format!("{old_d}/")) {
++                    return Some(format!("{new_d}/{rest}"));
++                }
++                if p.trim_end_matches('/') == old_d.as_str() {
++                    return Some(if p.ends_with('/') { format!("{new_d}/") } else { new_d.clone() });
++                }
++            }
++            None
++        };
++
++        let mut old_id_to_new_rel: HashMap<String, String> = HashMap::new();
++        for (old_rel, new_rel) in copied_files {
++            for old_qid in self.ids_at(old_rel) {
++                old_id_to_new_rel.insert(old_qid, new_rel.clone());
++            }
++        }
++
++        let live_rels: HashSet<String> = self.index.values()
++            .filter(|m| !m.local() && m.folder.is_none())
++            .map(|m| m.rel.clone())
++            .collect();
++
++        fn strip_doc_ext(rel: &str) -> &str {
++            let name = base_name(rel);
++            let stem = stem_of(name);
++            let dir = parent_rel(rel);
++            if dir.is_empty() { stem } else { &rel[..dir.len() + 1 + stem.len()] }
++        }
++
++        fn rewrite_wiki_for_copy(
++            doc: &mut Document,
++            was_dir: &str,
++            copied_files: &[(String, String)],
++            new_rels_set: &HashSet<&str>,
++        ) -> bool {
++            fn already_points_to_copy(norm: &str, new_rels_set: &HashSet<&str>) -> bool {
++                new_rels_set.iter().any(|new_rel| {
++                    norm.eq_ignore_ascii_case(new_rel)
++                        || norm.eq_ignore_ascii_case(strip_doc_ext(new_rel))
++                })
++            }
++
++            fn match_copied_wiki_target<'a>(
++                page: &str,
++                was_dir: &str,
++                copied_files: &'a [(String, String)],
++                new_rels_set: &HashSet<&str>,
++            ) -> Option<(&'a str, &'a str)> {
++                let norm = page.trim().trim_start_matches("./").trim_start_matches('/');
++                if norm.is_empty() || already_points_to_copy(norm, new_rels_set) {
++                    return None;
++                }
++                let norm_low = norm.to_ascii_lowercase();
++                let resolved_exact = layout::resolve(was_dir, norm);
++                let resolved_md = layout::resolve(was_dir, &format!("{norm}.md"));
++                let resolved_xml = layout::resolve(was_dir, &format!("{norm}.xml"));
++
++                for (old_rel, new_rel) in copied_files {
++                    let old_no_ext = strip_doc_ext(old_rel);
++                    if norm.eq_ignore_ascii_case(old_rel)
++                        || norm.eq_ignore_ascii_case(old_no_ext)
++                        || resolved_exact.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(old_rel))
++                        || resolved_md.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(old_rel))
++                        || resolved_xml.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(old_rel))
++                    {
++                        return Some((old_rel.as_str(), new_rel.as_str()));
++                    }
++                }
++
++                // Bare stem `[[doc2]]`: match if uniquely identifying one doc inside the copied subtree.
++                if !norm.contains('/') && !norm.contains('\\') {
++                    let mut matches = copied_files.iter().filter(|(old_rel, _)| {
++                        stem_of(base_name(old_rel)).to_ascii_lowercase() == norm_low
++                    });
++                    if let (Some((old_rel, new_rel)), None) = (matches.next(), matches.next()) {
++                        return Some((old_rel.as_str(), new_rel.as_str()));
++                    }
++                }
++                None
++            }
++
++            fn walk_blocks(
++                blocks: &mut [crate::model::Block],
++                was_dir: &str,
++                copied_files: &[(String, String)],
++                new_rels_set: &HashSet<&str>,
++                changed: &mut bool,
++            ) {
++                for b in blocks {
++                    if b.text.runs.iter().any(|r| r.marks.link.as_deref().is_some_and(|l| l.starts_with("quiet-wiki:"))) {
++                        let mut out = crate::model::RichText::default();
++                        for (r, m) in b.text.spans() {
++                            let seg = &b.text.text[r];
++                            let mut m = m.clone();
++                            let mut new_seg: Option<String> = None;
++                            if let Some(raw) = m.link.as_deref().and_then(|l| l.strip_prefix("quiet-wiki:")).map(str::to_string) {
++                                let (before_pipe, alias_opt) = match raw.split_once('|') {
++                                    Some((a, b)) => (a, Some(b)),
++                                    None => (raw.as_str(), None),
++                                };
++                                let (page_part, anchor_opt) = match before_pipe.split_once('#') {
++                                    Some((a, b)) => (a, Some(b)),
++                                    None => (before_pipe, None),
++                                };
++                                let (wiki_page, _) = crate::markdown::wiki_parts(&raw);
++                                let lookup = if !wiki_page.is_empty() { wiki_page } else { page_part.trim() };
++                                if let Some((_old_rel, new_rel)) = match_copied_wiki_target(lookup, was_dir, copied_files, new_rels_set) {
++                                    let has_ext = Path::new(lookup).extension().is_some_and(|e| {
++                                        let s = e.to_string_lossy();
++                                        s.eq_ignore_ascii_case("md") || s.eq_ignore_ascii_case("xml")
++                                    });
++                                    let new_page = if has_ext { new_rel } else { strip_doc_ext(new_rel) };
++                                    let new_before_pipe = match anchor_opt {
++                                        Some(a) => format!("{new_page}#{a}"),
++                                        None => new_page.to_string(),
++                                    };
++                                    let new_raw = match alias_opt {
++                                        Some(alias) => format!("{new_before_pipe}|{alias}"),
++                                        None => new_before_pipe.clone(),
++                                    };
++                                    if new_raw != raw {
++                                        m.link = Some(format!("quiet-wiki:{new_raw}"));
++                                        if alias_opt.is_none() && seg == before_pipe {
++                                            new_seg = Some(new_before_pipe);
++                                        }
++                                        *changed = true;
++                                    }
++                                }
++                            }
++                            out.push(new_seg.as_deref().unwrap_or(seg), m);
++                        }
++                        b.text = out;
++                    }
++                    walk_blocks(&mut b.children, was_dir, copied_files, new_rels_set, changed);
++                    if let crate::model::BlockKind::Table(t) = &mut b.kind {
++                        for row in &mut t.rows {
++                            for cell in row {
++                                walk_blocks(&mut cell.blocks, was_dir, copied_files, new_rels_set, changed);
++                            }
++                        }
++                    }
++                }
++            }
++
++            let mut changed = false;
++            walk_blocks(&mut doc.blocks, was_dir, copied_files, new_rels_set, &mut changed);
++            changed
++        }
++
++        let mut targets: Vec<(String, String, String)> = vec![];
++        for (old_rel, new_rel) in copied_files {
++            for k in self.ids_at(new_rel) {
++                let Some(m) = self.index.get(&k) else { continue };
++                if m.folder.is_none() && !m.local() && m.kind.is_doc() && m.kind != DocKind::Board {
++                    targets.push((k, old_rel.clone(), new_rel.clone()));
++                }
++            }
++        }
++        targets.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
++
++        let mut synced: Vec<PathBuf> = vec![];
++        let mut rewritten_rels: Vec<String> = vec![];
++
++        for (k, was_rel, cur_rel) in targets {
++            let was_dir = parent_rel(&was_rel).to_string();
++            let now_dir = parent_rel(&cur_rel).to_string();
++            let markdown = self.is_markdown(&k);
++            let path = self.path(&k);
++            let Ok(text) = crate::vfs::read_to_string(&path) else { continue };
++
++            let mut doc = if markdown {
++                match self.parse_doc(&k, &text) {
++                    Ok(d) => d,
++                    Err(_) => continue,
++                }
++            } else {
++                match docxml::parse(&text) {
++                    Ok(mut d) => {
++                        self.sources_here(&k, &mut d, false);
++                        d
++                    }
++                    Err(_) => continue,
++                }
++            };
++
++            let mut changed = false;
++
++            // 1. Plain relative file links (both DocxXML <a> and Markdown [text](rel)).
++            let relinked = doc.map_links(&mut |h| {
++                if let Some(cur_target) = layout::link_path(&now_dir, h) {
++                    let target_exists = live_rels.contains(&cur_target) || self.abs(&cur_target).fs_exists();
++                    if target_exists && copied_target(&cur_target).is_none() {
++                        return None;
++                    }
++                }
++                layout::rebase_link(&was_dir, &now_dir, h, &copied_target)
++            });
++            changed |= relinked;
++
++            // 2. DocxXML @mention inline links (<inline type="doc" href="...">Title</inline>).
++            if !markdown {
++                let mut mentioned = false;
++                layout::each_inline(&mut doc, &mut |i| {
++                    let Some(l) = i.doc_link().cloned() else { return };
++                    if let Some(href) = docxml::doc_link_href(&i.xml) {
++                        if let Some(cur_target) = layout::resolve(&now_dir, &href) {
++                            if live_rels.contains(&cur_target) && copied_target(&cur_target).is_none() {
++                                return;
++                            }
++                        }
++                        let Some(resolved) = layout::resolve(&was_dir, &href) else { return };
++                        let target_after = copied_target(&resolved).unwrap_or(resolved);
++                        let new_href = layout::relative(&now_dir, &target_after);
++                        if new_href != href {
++                            i.xml = docxml::doc_link_href_xml(&new_href, &l.title);
++                            mentioned = true;
++                        }
++                    } else if let Some(new_rel) = old_id_to_new_rel.get(&l.id) {
++                        let new_href = layout::relative(&now_dir, new_rel);
++                        i.xml = docxml::doc_link_href_xml(&new_href, &l.title);
++                        mentioned = true;
++                    }
++                });
++                changed |= mentioned;
++            } else {
++                // 3. Markdown [[wiki]] links (quiet-wiki:...).
++                changed |= rewrite_wiki_for_copy(&mut doc, &was_dir, copied_files, &new_rels_set);
++            }
++
++            // 4. Image & attachment sources (both in-folder attachments and rebased .assets/ paths).
++            let (from_abs, to_abs, mut resourced) = (self.abs(&was_dir), self.abs(&now_dir), false);
++            doc.map_sources(|src| {
++                let at = Path::new(src);
++                if at.fs_is_absolute() {
++                    let new = crate::paths::portable_in(at, &self.top_dir)
++                        .and_then(|rel| copied_target(&rel))
++                        .map(|rel| self.abs(&rel));
++                    resourced |= new.is_some();
++                    return new.map(|p| p.to_string_lossy().into_owned());
++                }
++                if markdown && !src.is_empty() && !src.contains("://") && !src.starts_with("data:") {
++                    let resolved_from_was = crate::paths::resolve(src, &from_abs);
++                    if let Some(rel) = crate::paths::portable_in(&resolved_from_was, &self.top_dir) {
++                        let target_rel = copied_target(&rel).unwrap_or(rel);
++                        let target_abs = self.abs(&target_rel);
++                        if target_abs.fs_exists() {
++                            if crate::paths::portable(&target_abs, &to_abs).as_deref() != Some(src) {
++                                resourced = true;
++                            }
++                            return Some(target_abs.to_string_lossy().into_owned());
++                        }
++                    }
++                }
++                None
++            });
++            changed |= resourced;
++
++            if !changed {
++                continue;
++            }
++
++            let out = self.serialize_doc(&k, &doc, markdown.then_some(text.as_str()));
++            if out == text {
++                continue;
++            }
++            write_atomic_then(&path, out.as_bytes(), false)?;
++            if let Some(dir) = path.parent() && !synced.iter().any(|d| d == dir) {
++                synced.push(dir.to_path_buf());
++            }
++            self.parsed.remove(&k);
++            rewritten_rels.push(cur_rel);
++        }
++
++        #[cfg(unix)]
++        for dir in &synced {
++            crate::vfs::File::open(dir).and_then(|f| f.sync_all())?;
++        }
++        #[cfg(not(unix))]
++        drop(synced);
++
++        Ok(rewritten_rels)
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/core/src/table/sqlite.rs b/crates/core/src/table/sqlite.rs
+index 569cf67..db246ac 100644
+--- a/crates/core/src/table/sqlite.rs
++++ b/crates/core/src/table/sqlite.rs
+@@ -370,6 +370,31 @@ pub fn all_text(path: &Path) -> Result<String> {
+     Ok(out)
+ }
+ 
++/// Read-only inspection of all non-null 笔记 (`type = 'note'`) cell hrefs in a SQLite table file.
++/// Opens with `SQLITE_OPEN_READ_ONLY` without writing PRAGMAs so the file is never modified.
++pub fn read_note_refs(path: &Path) -> Result<Vec<String>> {
++    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
++        .with_context(|| format!("opening {} read-only", path.display()))?;
++    let file = tables(&conn)?;
++    if !file.iter().any(|t| t == "_fields") { return Ok(vec![]); }
++    let columns: Vec<(String, String)> = grid(&conn, "SELECT table_name, name FROM _fields WHERE type = 'note'")
++        .iter()
++        .map(|r| (text(&r[0]), text(&r[1])))
++        .filter(|(t, _)| file.contains(t))
++        .collect();
++    let mut refs = vec![];
++    for (t, c) in &columns {
++        let Ok(mut stmt) = conn.prepare(&format!("SELECT {c} FROM {t} WHERE {c} IS NOT NULL", t = q(t), c = q(c))) else { continue };
++        let cells: Vec<String> = stmt.query_map([], |r| r.get::<_, Sql>(0))?
++            .filter_map(|r| r.ok())
++            .map(|v| text(&v))
++            .filter(|s| !s.trim().is_empty())
++            .collect();
++        refs.extend(cells);
++    }
++    Ok(refs)
++}
++
+ /// Give every 笔记 cell of the file the path `f` returns for it (None: as it
+ /// is): a note or the table itself was renamed or moved (`Store::relocate`).
+ /// Only the cells that change are written, the rows stamped as changed now, by
+diff --git a/src/app.rs b/src/app.rs
+index 0f312b1..7d952ae 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -431,6 +431,10 @@ pub struct Workspace {
+     /// only in iCloud (#406); opened when it arrives unless another was.
+     pub downloading: Option<String>,
+     pub status: SaveStatus,
++    #[cfg(target_family = "wasm")]
++    pub(crate) edit_gen: u64,
++    #[cfg(target_family = "wasm")]
++    pub(crate) host_save_in_flight: bool,
+     pub row_menu: Option<RowMenu>,
+     pub rename: Option<Rename>,
+     pub(crate) file_history: crate::file_history::FileHistory,
+@@ -758,6 +762,10 @@ impl Workspace {
+             search_open: false,
+             downloading: None,
+             status: SaveStatus::Idle,
++            #[cfg(target_family = "wasm")]
++            edit_gen: 0,
++            #[cfg(target_family = "wasm")]
++            host_save_in_flight: false,
+             row_menu: None,
+             rename: None,
+             file_history: Default::default(),
+@@ -1172,6 +1180,10 @@ impl Workspace {
+         self.reveal_in_tree(id);
+         self.sync_sub_pages(cx);
+         self.status = SaveStatus::Idle;
++        #[cfg(target_family = "wasm")]
++        if crate::web::is_hosted() {
++            crate::web::report_save_status("idle", Some(id), None);
++        }
+         self.row_menu = None;
+         self.doc_menu = false;
+         self.doc_sub = None;
+@@ -1519,6 +1531,13 @@ impl Workspace {
+ 
+     fn schedule_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+         if self.preview.is_some() { return }
++        #[cfg(target_family = "wasm")]
++        {
++            self.edit_gen = self.edit_gen.wrapping_add(1);
++            if crate::web::is_hosted() {
++                crate::web::report_save_status("saving", self.current.as_deref(), None);
++            }
++        }
+         self.status = SaveStatus::Saving;
+         if !self.unsaved || self.dirty_since.is_none() {
+             self.dirty_since = Some(Instant::now());
+@@ -1573,6 +1592,8 @@ impl Workspace {
+     /// to write over it (保存失败: 重试, 另存副本, 重新载入), a document and a 画板 alike.
+     fn refresh_external(&mut self, on_stack: Option<gpui::WindowId>, cx: &mut Context<Self>) -> bool {
+         if self.preview.is_some() || self.store.file_task_busy() || self.tree_writes_pending() || matches!(self.confirm, Some(Confirm::SaveFailed)) { return false }
++        #[cfg(target_family = "wasm")]
++        if self.host_save_in_flight || matches!(self.status, SaveStatus::Failed(_)) { return false }
+         let Some(id) = self.current.clone() else { return true };
+         if !self.unsaved { self.follow_moved_links(cx); }
+         if self.store.kind(&id) == crate::store::DocKind::Table { return true }
+@@ -1657,6 +1678,10 @@ impl Workspace {
+         // A rename or move on its way lands first: this save then goes where the file is.
+         self.settle_tree_writes(cx);
+         self.follow_moved_links(cx);
++        #[cfg(target_family = "wasm")]
++        if crate::web::is_hosted() && self.store.is_markdown(&id) {
++            return self.flush_hosted_markdown(id, ed, cx);
++        }
+         let doc = &ed.read(cx).core.doc;
+         let (title, icon, body, reminders, links) = (doc.title.text.clone(), doc.icon.clone(), doc.plain_text(), doc.reminders(), doc.doc_links());
+         match self.store.with(Some(&id), |s| s.save_editor_naming_later(&id, doc)) {
+@@ -1716,6 +1741,133 @@ impl Workspace {
+         !self.unsaved
+     }
+ 
++    /// Hosted WASM Markdown commit: intercept before `Store::save` and delegate
++    /// disk persistence to the Cherry host (`postMessage` -> `quiet_md.save_doc`
++    /// IPC -> `quiet-sidecar`). Only marks `SaveStatus::Saved` after a positive
++    /// receipt with `sha256`.
++    #[cfg(target_family = "wasm")]
++    fn flush_hosted_markdown(&mut self, id: String, ed: Entity<Editor>, cx: &mut Context<Self>) -> bool {
++        if self.host_save_in_flight {
++            self.status = SaveStatus::Saving;
++            cx.notify();
++            return true;
++        }
++        let saved_doc = ed.read(cx).core.doc.clone();
++        let (title, icon, plain_body, reminders, links) = (
++            saved_doc.title.text.clone(),
++            saved_doc.icon.clone(),
++            saved_doc.plain_text(),
++            saved_doc.reminders(),
++            saved_doc.doc_links(),
++        );
++        let serialized = match self.store.with(Some(&id), |s| s.serialize_for_save(&id, &saved_doc)) {
++            Ok(text) => text,
++            Err(e) => {
++                let msg = crate::localized_format!("保存失败：{}", "Could not save: {}", crate::settings::diagnostic(&e.to_string()));
++                self.status = SaveStatus::Failed(msg.clone());
++                self.dirty_since = Some(Instant::now());
++                crate::web::report_save_status("failed", Some(&id), Some(&msg));
++                cx.notify();
++                return false;
++            }
++        };
++        let vfs_path = self.store.file_path(&id);
++        let expected_sha = crate::web::expected_sha_for(&id, vfs_path.as_deref());
++        let (req_id, rx) = match crate::web::start_host_save(&id, &serialized, expected_sha.as_deref()) {
++            Ok(pair) => pair,
++            Err(err) => {
++                let msg = crate::localized_format!("保存失败：{}", "Could not save: {}", err);
++                self.status = SaveStatus::Failed(msg.clone());
++                self.dirty_since = Some(Instant::now());
++                crate::web::report_save_status("failed", Some(&id), Some(&msg));
++                cx.notify();
++                return false;
++            }
++        };
++
++        let save_gen = self.edit_gen;
++        self.host_save_in_flight = true;
++        self.status = SaveStatus::Saving;
++        crate::web::report_save_status("saving", Some(&id), None);
++        cx.notify();
++
++        cx.spawn(async move |this, cx| {
++            let timeout = cx.background_executor().timer(Duration::from_secs(15));
++            futures::pin_mut!(rx);
++            futures::pin_mut!(timeout);
++            let reply = match futures::future::select(rx, timeout).await {
++                futures::future::Either::Left((Ok(r), _)) => r,
++                futures::future::Either::Left((Err(_), _)) => crate::web::HostSaveReply {
++                    ok: false,
++                    sha256: None,
++                    error: Some("宿主保存通道已关闭".to_string()),
++                    code: Some("HOST_CHANNEL_CLOSED".to_string()),
++                },
++                futures::future::Either::Right((_, _)) => {
++                    crate::web::cancel_host_save(&req_id);
++                    crate::web::HostSaveReply {
++                        ok: false,
++                        sha256: None,
++                        error: Some("保存超时（15s 未收到宿主回执）".to_string()),
++                        code: Some("HOST_SAVE_TIMEOUT".to_string()),
++                    }
++                }
++            };
++
++            let _ = this.update(cx, |w, cx| {
++                w.host_save_in_flight = false;
++                if reply.ok && let Some(new_sha) = reply.sha256.as_deref().filter(|s| !s.is_empty()) {
++                    crate::web::record_doc_sha(&id, new_sha);
++                    // Sync in-memory VFS only after disk write is confirmed by sidecar.
++                    if let Ok((meta, _)) = w.store.with(Some(&id), |s| s.save_editor_naming_later(&id, &saved_doc)) {
++                        if let Some(e) = w.entries.edit().iter_mut().find(|e| e.id == id) {
++                            e.title = title;
++                            e.icon = icon;
++                            e.body = plain_body.into();
++                            e.reminders = reminders;
++                            e.links = links;
++                            e.meta = w.store.as_row(&id, meta.clone());
++                        }
++                        w.store.saved(&id);
++                        ed.update(cx, |e, cx| {
++                            e.modified = meta.modified;
++                            cx.notify();
++                        });
++                    }
++                    if w.current.as_deref() == Some(id.as_str()) {
++                        if w.edit_gen == save_gen {
++                            w.unsaved = false;
++                            w.dirty_since = None;
++                            w.status = SaveStatus::Saved;
++                            crate::web::report_save_status("saved", Some(&id), Some(new_sha));
++                        } else if w.unsaved {
++                            w.status = SaveStatus::Saving;
++                            w.flush(cx);
++                        }
++                    }
++                    w.sort();
++                    cx.notify();
++                } else {
++                    let err_text = reply.error.unwrap_or_else(|| "未知错误".to_string());
++                    let is_conflict = reply.code.as_deref() == Some("CONFLICT_MODIFIED");
++                    let msg = if is_conflict {
++                        crate::localized_format!("保存冲突（未覆盖磁盘）：{}", "Save conflict (disk unchanged): {}", err_text)
++                    } else {
++                        crate::localized_format!("保存失败：{}", "Could not save: {}", err_text)
++                    };
++                    log::error!("hosted save failed for {id} (code={:?}): {err_text}", reply.code);
++                    w.status = SaveStatus::Failed(msg.clone());
++                    w.unsaved = true;
++                    w.dirty_since = Some(Instant::now());
++                    crate::web::report_save_status("failed", Some(&id), Some(&msg));
++                    cx.notify();
++                }
++            });
++        }).detach();
++
++        true
++    }
++
+     /// Save the open document before something replaces it. When the save
+     /// fails nothing is replaced: the 保存失败 dialog offers 重试 / 放弃修改
+     /// and runs `then` after either.
+@@ -1773,6 +1925,10 @@ impl Workspace {
+                     self.save_task = None;
+                     self.unsaved = false;
+                     self.status = SaveStatus::Idle;
++                    #[cfg(target_family = "wasm")]
++                    if crate::web::is_hosted() {
++                        crate::web::report_save_status("idle", Some(&id), None);
++                    }
+                     self.dirty_since = None;
+                     self.entries.set(self.store.list());
+                     self.sort();
+@@ -1898,8 +2054,12 @@ impl Workspace {
+         let board_block = self.editor.as_ref().is_some_and(|e| e.read(cx).board_block_open());
+         let table_block = self.editor.as_ref().is_some_and(|e| e.read(cx).table_block_open());
+         let table_file = self.editor.as_ref().is_some_and(|e| e.read(cx).table_file);
+-        let save_error = match &self.status {
+-            SaveStatus::Failed(error) => Some(error.clone()),
++        let save_badge: Option<(String, bool)> = match &self.status {
++            SaveStatus::Failed(error) => Some((error.clone(), true)),
++            #[cfg(target_family = "wasm")]
++            SaveStatus::Saving if crate::web::is_hosted() => Some((crate::settings::tr("保存中…", "Saving…").to_string(), false)),
++            #[cfg(target_family = "wasm")]
++            SaveStatus::Saved if crate::web::is_hosted() => Some((crate::settings::tr("已保存", "Saved").to_string(), false)),
+             _ => None,
+         };
+         // Independent icon controls, with equal top and right insets.
+@@ -2059,9 +2219,9 @@ impl Workspace {
+                             ),
+ 
+                     )
+-                    .when_some(save_error, |d, error| d.child(
+-                        div().id("save-status-error").when(self.unsaved, |d| d.cursor_pointer().on_click(cx.listener(|w, _, _, cx| { w.confirm = Some(Confirm::SaveFailed); cx.notify(); }))).min_w_0().max_w(px(220.)).text_size(px(12.)).line_height(px(18.))
+-                            .text_color(theme::c(craft::R400)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(error),
++                    .when_some(save_badge, |d, (label, is_error)| d.child(
++                        div().id("save-status-error").when(is_error && self.unsaved, |d| d.cursor_pointer().on_click(cx.listener(|w, _, _, cx| { w.confirm = Some(Confirm::SaveFailed); cx.notify(); }))).min_w_0().max_w(px(260.)).text_size(px(12.)).line_height(px(18.))
++                            .text_color(if is_error { theme::c(craft::R400) } else { crate::ui::crumb_ink() }).overflow_hidden().whitespace_nowrap().text_ellipsis().child(label),
+                     )),
+             )
+             .child(div().flex_1().min_w(px(16.)))
+diff --git a/src/web.rs b/src/web.rs
+index 20cce06..69e4160 100644
+--- a/src/web.rs
++++ b/src/web.rs
+@@ -1,12 +1,17 @@
+-//! The web build (wasm32): the site's live demo. A sample library is fetched
+-//! as one bundle and kept in memory (`fdl_core::vfs`), so edits last until the
+-//! page reloads. The browser has no system fonts: the UI font and the
+-//! monospace font are fetched too, and CJK text falls back to the browser's
+-//! canvas text (gpui_web).
++//! The web build (wasm32): the site's live demo, plus hosted mode inside
++//! Cherry Studio where Markdown document saves round-trip through the parent
++//! window (`postMessage` -> `quiet_md.save_doc` IPC -> `quiet-sidecar`).
+ 
+ use crate::*;
++use futures::channel::oneshot;
++use sha2::{Digest, Sha256};
+ use std::borrow::Cow;
+-use wasm_bindgen::JsCast;
++use std::collections::HashMap;
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{LazyLock, Mutex};
++use wasm_bindgen::closure::Closure;
++use wasm_bindgen::{JsCast, JsValue};
+ use wasm_bindgen_futures::JsFuture;
+ 
+ /// Fonts next to the page, in `fonts/`: what the first screen draws with
+@@ -15,6 +20,193 @@ const FONTS: &[&str] = &["Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBol
+ /// …and the rest, fetched once the window is up (text in them is laid out again as they arrive).
+ const LATER_FONTS: &[&str] = &["Inter-Italic.ttf", "Inter-MediumItalic.ttf", "Inter-SemiBoldItalic.ttf", "Inter-BoldItalic.ttf", "JetBrainsMono-Italic.ttf", "JetBrainsMono-Bold.ttf"];
+ 
++static HOSTED: AtomicBool = AtomicBool::new(false);
++static HOST_LIBRARY: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
++static INITIAL_FILE_SHA256: LazyLock<Mutex<HashMap<PathBuf, String>>> = LazyLock::new(Default::default);
++static DOC_SHA256: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
++static PENDING_SAVES: LazyLock<Mutex<HashMap<String, oneshot::Sender<HostSaveReply>>>> = LazyLock::new(Default::default);
++static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
++
++#[derive(Clone, Debug)]
++pub struct HostSaveReply {
++    pub ok: bool,
++    pub sha256: Option<String>,
++    pub error: Option<String>,
++    pub code: Option<String>,
++}
++
++pub fn is_hosted() -> bool {
++    HOSTED.load(Ordering::Acquire)
++}
++
++pub fn host_library() -> Option<String> {
++    HOST_LIBRARY.lock().unwrap().clone()
++}
++
++fn sha256_hex(bytes: &[u8]) -> String {
++    let digest = Sha256::digest(bytes);
++    let mut out = String::with_capacity(digest.len() * 2);
++    for b in digest {
++        use std::fmt::Write as _;
++        let _ = write!(&mut out, "{b:02x}");
++    }
++    out
++}
++
++/// Last confirmed disk SHA-256 for `doc_id` (updated only after sidecar confirms `ok: true`).
++pub fn expected_sha_for(doc_id: &str, vfs_path: Option<&Path>) -> Option<String> {
++    if let Some(sha) = DOC_SHA256.lock().unwrap().get(doc_id).cloned() {
++        return Some(sha);
++    }
++    let path = vfs_path?;
++    let initial = INITIAL_FILE_SHA256.lock().unwrap().get(path).cloned()
++        .or_else(|| fdl_core::vfs::read(path).ok().map(|b| sha256_hex(&b)));
++    if let Some(sha) = &initial {
++        DOC_SHA256.lock().unwrap().insert(doc_id.to_string(), sha.clone());
++    }
++    initial
++}
++
++pub fn record_doc_sha(doc_id: &str, sha256: &str) {
++    DOC_SHA256.lock().unwrap().insert(doc_id.to_string(), sha256.to_ascii_lowercase());
++}
++
++fn post_to_parent(obj: &js_sys::Object) -> Result<(), String> {
++    let win = web_sys::window().ok_or_else(|| "no window".to_string())?;
++    let parent = win.parent().map_err(|e| format!("parent: {e:?}"))?.ok_or_else(|| "no parent window".to_string())?;
++    if js_sys::Object::is(&win.clone().into(), &parent.clone().into()) {
++        return Err("not running inside an iframe host".to_string());
++    }
++    // Parent in packaged Electron is `file://` (opaque "null" origin), which requires "*".
++    // Parent validates `event.origin === "cherry-quiet://app"` on receipt.
++    parent.post_message(obj, "*").map_err(|e| format!("postMessage failed: {e:?}"))
++}
++
++pub fn start_host_save(
++    id: &str,
++    body: &str,
++    expected_sha: Option<&str>,
++) -> Result<(String, oneshot::Receiver<HostSaveReply>), String> {
++    let req_id = format!("wsave-{}", NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed));
++    let (tx, rx) = oneshot::channel();
++    PENDING_SAVES.lock().unwrap().insert(req_id.clone(), tx);
++
++    let obj = js_sys::Object::new();
++    let _ = js_sys::Reflect::set(&obj, &"kind".into(), &"save".into());
++    let _ = js_sys::Reflect::set(&obj, &"reqId".into(), &req_id.clone().into());
++    let _ = js_sys::Reflect::set(&obj, &"id".into(), &id.into());
++    let _ = js_sys::Reflect::set(&obj, &"body".into(), &body.into());
++    if let Some(lib) = host_library() {
++        let _ = js_sys::Reflect::set(&obj, &"library".into(), &lib.into());
++    }
++    if let Some(sha) = expected_sha {
++        let _ = js_sys::Reflect::set(&obj, &"expectedSha".into(), &sha.into());
++    }
++
++    if let Err(err) = post_to_parent(&obj) {
++        PENDING_SAVES.lock().unwrap().remove(&req_id);
++        return Err(err);
++    }
++    Ok((req_id, rx))
++}
++
++pub fn cancel_host_save(req_id: &str) {
++    PENDING_SAVES.lock().unwrap().remove(req_id);
++}
++
++pub fn report_save_status(status: &str, doc_id: Option<&str>, detail: Option<&str>) {
++    let Some(win) = web_sys::window() else { return };
++    let obj = js_sys::Object::new();
++    let _ = js_sys::Reflect::set(&obj, &"kind".into(), &"save_status".into());
++    let _ = js_sys::Reflect::set(&obj, &"status".into(), &status.into());
++    if let Some(id) = doc_id {
++        let _ = js_sys::Reflect::set(&obj, &"docId".into(), &id.into());
++        if let Some(sha) = DOC_SHA256.lock().unwrap().get(id).cloned() {
++            let _ = js_sys::Reflect::set(&obj, &"sha256".into(), &sha.into());
++        }
++    }
++    if let Some(d) = detail {
++        let _ = js_sys::Reflect::set(&obj, &"detail".into(), &d.into());
++    }
++    let _ = js_sys::Reflect::set(&obj, &"ts".into(), &js_sys::Date::now().into());
++    let _ = js_sys::Reflect::set(&win, &"__quietSaveStatus".into(), &obj);
++    if is_hosted() {
++        let _ = post_to_parent(&obj);
++    }
++}
++
++fn init_host_bridge() {
++    let Some(win) = web_sys::window() else { return };
++    let params = win.location().search().ok().and_then(|q| web_sys::UrlSearchParams::new_with_str(&q).ok());
++    let mode = params.as_ref().and_then(|p| p.get("mode"));
++    let lib = params.as_ref().and_then(|p| p.get("library")).filter(|s| !s.trim().is_empty());
++    let hosted = mode.as_deref() == Some("hosted") || lib.is_some();
++    if !hosted {
++        return;
++    }
++
++    HOSTED.store(true, Ordering::Release);
++    if let Some(lib_path) = lib {
++        *HOST_LIBRARY.lock().unwrap() = Some(lib_path);
++    }
++
++    let listener = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
++        let Some(win) = web_sys::window() else { return };
++        let Ok(Some(parent)) = win.parent() else { return };
++        let from_parent = ev.source().is_some_and(|src| {
++            let src_val: JsValue = src.into();
++            let parent_val: JsValue = parent.into();
++            js_sys::Object::is(&src_val, &parent_val)
++        });
++        if !from_parent {
++            return;
++        }
++        let data = ev.data();
++        if !data.is_object() || data.is_null() {
++            return;
++        }
++        let kind = js_sys::Reflect::get(&data, &"kind".into()).ok().and_then(|v| v.as_string());
++        match kind.as_deref() {
++            Some("init") => {
++                if let Some(lib_path) = js_sys::Reflect::get(&data, &"library".into())
++                    .ok()
++                    .and_then(|v| v.as_string())
++                    .filter(|s| !s.trim().is_empty())
++                {
++                    *HOST_LIBRARY.lock().unwrap() = Some(lib_path);
++                }
++            }
++            Some("save_result") => {
++                let Some(req_id) = js_sys::Reflect::get(&data, &"reqId".into()).ok().and_then(|v| v.as_string()) else {
++                    return;
++                };
++                let ok = js_sys::Reflect::get(&data, &"ok".into()).ok().and_then(|v| v.as_bool()).unwrap_or(false);
++                let sha256 = js_sys::Reflect::get(&data, &"sha256".into()).ok().and_then(|v| v.as_string());
++                let error = js_sys::Reflect::get(&data, &"error".into()).ok().and_then(|v| v.as_string());
++                let code = js_sys::Reflect::get(&data, &"code".into()).ok().and_then(|v| v.as_string());
++                if let Some(tx) = PENDING_SAVES.lock().unwrap().remove(&req_id) {
++                    let _ = tx.send(HostSaveReply { ok, sha256, error, code });
++                }
++            }
++            _ => {}
++        }
++    });
++
++    if let Err(e) = win.add_event_listener_with_callback("message", listener.as_ref().unchecked_ref()) {
++        log::error!("failed to install host message listener: {e:?}");
++    } else {
++        listener.forget();
++    }
++
++    let ready = js_sys::Object::new();
++    let _ = js_sys::Reflect::set(&ready, &"kind".into(), &"ready".into());
++    let _ = js_sys::Reflect::set(&ready, &"mode".into(), &"hosted".into());
++    if let Some(lib_path) = host_library() {
++        let _ = js_sys::Reflect::set(&ready, &"library".into(), &lib_path.into());
++    }
++    let _ = post_to_parent(&ready);
++}
++
+ async fn fetch(url: &str) -> Result<Vec<u8>, String> {
+     let window = web_sys::window().ok_or("no window")?;
+     let resp: web_sys::Response = JsFuture::from(window.fetch_with_str(url)).await
+@@ -24,9 +216,12 @@ async fn fetch(url: &str) -> Result<Vec<u8>, String> {
+     Ok(js_sys::Uint8Array::new(&buf).to_vec())
+ }
+ 
+-/// `?lib=<name>` picks `libraries/<name>.qmdb`; the page can also set
+-/// `window.QUIET_MD_LIBRARY`.
++/// `?lib=<name>` picks `libraries/<name>.qmdb`; in hosted mode, fetch the live
++/// disk-backed library bundle from `cherry-quiet://app/live-library.qmdb`.
+ fn library_url() -> String {
++    if is_hosted() {
++        return format!("live-library.qmdb?t={}", js_sys::Date::now() as u64);
++    }
+     let window = web_sys::window();
+     let from_global = window.as_ref().and_then(|w| js_sys::Reflect::get(w, &"QUIET_MD_LIBRARY".into()).ok()).and_then(|v| v.as_string());
+     let from_query = window.and_then(|w| w.location().search().ok())
+@@ -52,6 +247,7 @@ fn unpack(bytes: &[u8], root: &std::path::Path) -> Result<usize, String> {
+         *at = r.end;
+         Ok(r)
+     };
++    let hosted = is_hosted();
+     while at < bytes.len() {
+         let len = |r: std::ops::Range<usize>| u32::from_le_bytes(bytes[r].try_into().unwrap()) as usize;
+         let l = len(take(4, &mut at)?);
+@@ -59,7 +255,11 @@ fn unpack(bytes: &[u8], root: &std::path::Path) -> Result<usize, String> {
+         let l = len(take(4, &mut at)?);
+         let data = bytes[take(l, &mut at)?].to_vec();
+         if path.split('/').any(|c| c == "..") { continue }
+-        fdl_core::vfs::seed(&root.join(&path), data);
++        let full = root.join(&path);
++        if hosted {
++            INITIAL_FILE_SHA256.lock().unwrap().insert(full.clone(), sha256_hex(&data));
++        }
++        fdl_core::vfs::seed(&full, data);
+         n += 1;
+     }
+     Ok(n)
+@@ -91,6 +291,7 @@ fn status(text: &str) {
+ 
+ pub fn main() {
+     gpui_platform::web_init();
++    init_host_bridge();
+     status("Loading…");
+     wasm_bindgen_futures::spawn_local(async {
+         let root = store::Store::active_dir();
+diff --git a/web/index.html b/web/index.html
+index c783337..9564efe 100644
+--- a/web/index.html
++++ b/web/index.html
+@@ -9,7 +9,11 @@
+ <script>
+   // What src/web.rs fetches before the first frame, started now, alongside the wasm.
+   for (const f of ["Inter-Regular", "Inter-Medium", "Inter-SemiBold", "Inter-Bold", "JetBrainsMono-Regular"]) preload(`fonts/${f}.ttf`);
+-  { const lib = new URLSearchParams(location.search).get("lib"); preload(`libraries/${/^[\w-]+$/.test(lib || "") ? lib : "han-meimei"}.qmdb`); }
++  {
++    const q = new URLSearchParams(location.search);
++    const lib = q.get("lib");
++    if (q.get("mode") !== "hosted") preload(`libraries/${/^[\w-]+$/.test(lib || "") ? lib : "han-meimei"}.qmdb`);
++  }
+   function preload(href) { const l = document.createElement("link"); l.rel = "preload"; l.as = "fetch"; l.crossOrigin = "anonymous"; l.href = href; document.head.append(l); }
+ </script>
+ <style>

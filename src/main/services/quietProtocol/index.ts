@@ -4,6 +4,8 @@
 export {
   getQuietMimeType,
   handleQuietProtocolRequest,
+  LIVE_LIBRARY_BUNDLE_PATH,
+  packLiveLibraryQmdb,
   QUIET_PROTOCOL_HOST,
   QUIET_SUBPAGE_CSP,
   QuietProtocolService

@@ -6,12 +6,14 @@ import { session } from 'electron'
 import { application } from '@application'
 import { loggerService } from '@logger'
 import { BaseService, Injectable, Phase, ServicePhase } from '@main/core/lifecycle'
+import { ensureQuietLibraryDir, resolveQuietLibraryDir } from '@main/services/quietSidecar'
 
 import { CHERRY_QUIET_SCHEME } from './registerSchemes'
 
 const logger = loggerService.withContext('QuietProtocolService')
 
 export const QUIET_PROTOCOL_HOST = 'app'
+export const LIVE_LIBRARY_BUNDLE_PATH = 'live-library.qmdb'
 
 export const QUIET_SUBPAGE_CSP =
   "default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self'; frame-ancestors 'self' file: http://localhost:* http://127.0.0.1:*; base-uri 'none'; form-action 'none'"
@@ -34,6 +36,15 @@ const MIME_BY_EXT: Record<string, string> = {
   '.md': 'text/markdown; charset=utf-8'
 }
 
+const SKIP_FILE_NAMES = new Set(['.DS_Store'])
+const SKIP_QUIET_INTERNAL_ENTRIES = new Set([
+  'local',
+  'host-ops',
+  'history',
+  'sidecar-ids.json',
+  'sidecar-op-receipts.json'
+])
+
 export function getQuietMimeType(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase()
   return MIME_BY_EXT[ext] ?? 'application/octet-stream'
@@ -43,11 +54,76 @@ function isWithinRoot(target: string, rootReal: string): boolean {
   return target === rootReal || target.startsWith(rootReal + path.sep)
 }
 
+function shouldSkipLibraryEntry(relPath: string, name: string): boolean {
+  if (SKIP_FILE_NAMES.has(name) || name.endsWith('.bak') || name.endsWith('.lock')) return true
+  if (relPath.startsWith('.quiet/')) {
+    const firstSegment = relPath.slice('.quiet/'.length).split('/')[0]
+    if (SKIP_QUIET_INTERNAL_ENTRIES.has(firstSegment)) return true
+  }
+  return false
+}
+
 /**
- * Read-only handler for `cherry-quiet://app/` backed by a static bundle root directory.
+ * Packs a real disk Quiet library directory into the uncompressed `.qmdb` wire
+ * format (`[u32 LE pathLen][utf8 relPath][u32 LE dataLen][bytes]...`) consumed
+ * by quiet.md's WASM `unpack()` loader.
+ */
+export async function packLiveLibraryQmdb(libraryDir: string): Promise<Uint8Array> {
+  const rootReal = await fs.promises.realpath(libraryDir)
+  const rootStat = await fs.promises.stat(rootReal)
+  if (!rootStat.isDirectory()) {
+    const err = new Error(`Not a directory: ${libraryDir}`) as NodeJS.ErrnoException
+    err.code = 'ENOTDIR'
+    throw err
+  }
+
+  const chunks: Buffer[] = []
+
+  const walk = async (absDir: string, relPrefix: string): Promise<void> => {
+    const entries = await fs.promises.readdir(absDir, { withFileTypes: true })
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name
+      if (shouldSkipLibraryEntry(rel, entry.name)) continue
+
+      const absPath = path.join(absDir, entry.name)
+      let realPath: string
+      try {
+        realPath = await fs.promises.realpath(absPath)
+      } catch {
+        continue
+      }
+      if (!isWithinRoot(realPath, rootReal)) continue
+
+      const stat = await fs.promises.stat(realPath)
+      if (stat.isDirectory()) {
+        await walk(realPath, rel)
+      } else if (stat.isFile()) {
+        const relBuf = Buffer.from(rel, 'utf8')
+        const dataBuf = await fs.promises.readFile(realPath)
+        const relLen = Buffer.allocUnsafe(4)
+        relLen.writeUInt32LE(relBuf.byteLength, 0)
+        const dataLen = Buffer.allocUnsafe(4)
+        dataLen.writeUInt32LE(dataBuf.byteLength, 0)
+        chunks.push(relLen, relBuf, dataLen, dataBuf)
+      }
+    }
+  }
+
+  await walk(rootReal, '')
+  return new Uint8Array(Buffer.concat(chunks))
+}
+
+/**
+ * Read-only handler for `cherry-quiet://app/` backed by a static bundle root directory,
+ * plus dynamic `live-library.qmdb` packing from a real disk Quiet library directory.
  * Exported for direct unit testing without launching Electron.
  */
-export async function handleQuietProtocolRequest(request: Request, bundleRoot: string): Promise<Response> {
+export async function handleQuietProtocolRequest(
+  request: Request,
+  bundleRoot: string,
+  liveLibraryRoot?: string
+): Promise<Response> {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return new Response('Method Not Allowed', {
       status: 405,
@@ -79,6 +155,33 @@ export async function handleQuietProtocolRequest(request: Request, bundleRoot: s
 
   const trimmed = decodedPathname.replace(/^\/+/, '')
   const rel = trimmed.length === 0 ? 'index.html' : trimmed
+
+  if (rel === LIVE_LIBRARY_BUNDLE_PATH) {
+    if (!liveLibraryRoot) {
+      return new Response('Not Found', { status: 404 })
+    }
+    try {
+      const packed = await packLiveLibraryQmdb(liveLibraryRoot)
+      const headers = new Headers({
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(packed.byteLength),
+        'Content-Security-Policy': QUIET_SUBPAGE_CSP,
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store'
+      })
+      if (request.method === 'HEAD') {
+        return new Response(null, { status: 200, headers })
+      }
+      return new Response(packed as unknown as BodyInit, { status: 200, headers })
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return new Response('Not Found', { status: 404 })
+      }
+      logger.warn('Failed to pack live quiet library', { liveLibraryRoot, error })
+      return new Response('Internal Server Error', { status: 500 })
+    }
+  }
 
   let rootReal: string
   try {
@@ -136,17 +239,24 @@ export async function handleQuietProtocolRequest(request: Request, bundleRoot: s
 }
 
 /**
- * Serves bundled read-only quiet.md WASM static assets over `cherry-quiet://app/`.
+ * Serves bundled read-only quiet.md WASM static assets over `cherry-quiet://app/`
+ * and dynamically packs the real local Quiet library at `live-library.qmdb`.
  */
 @Injectable('QuietProtocolService')
 @ServicePhase(Phase.WhenReady)
 export class QuietProtocolService extends BaseService {
   protected async onInit(): Promise<void> {
     const bundleRoot = application.getPath('feature.quiet_md.web_bundle')
+    // 默认库目录可能还不存在（首次运行）→ 先建出来，否则 live-library.qmdb 打包失败、界面 404
+    const liveLibraryRoot = ensureQuietLibraryDir(resolveQuietLibraryDir())
     session.defaultSession.protocol.handle(CHERRY_QUIET_SCHEME, (request) =>
-      handleQuietProtocolRequest(request, bundleRoot)
+      handleQuietProtocolRequest(request, bundleRoot, liveLibraryRoot)
     )
     this.registerDisposable(() => session.defaultSession.protocol.unhandle(CHERRY_QUIET_SCHEME))
-    logger.info('Quiet protocol handler registered', { scheme: CHERRY_QUIET_SCHEME, bundleRoot })
+    logger.info('Quiet protocol handler registered', {
+      scheme: CHERRY_QUIET_SCHEME,
+      bundleRoot,
+      liveLibraryRoot
+    })
   }
 }
