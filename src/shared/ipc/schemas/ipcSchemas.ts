@@ -39,7 +39,7 @@ import { profileRequestSchemas } from './profile'
 import { providerRequestSchemas } from './provider'
 import { proxyRequestSchemas } from './proxy'
 import { type QuickAssistantEventSchemas, quickAssistantRequestSchemas } from './quickAssistant'
-import { quietMdRequestSchemas } from './quietMd'
+import { type QuietMdEventSchemas, quietMdRequestSchemas } from './quietMd'
 import { sandboxRequestSchemas } from './sandbox'
 import { type ScreenshotEventSchemas, screenshotRequestSchemas } from './screenshot'
 import { screenshotChatRequestSchemas, type ScreenshotChatEventSchemas } from './screenshotChat'
@@ -145,6 +145,7 @@ export type IpcEventSchemas = AiEventSchemas &
   NavigationEventSchemas &
   NotificationEventSchemas &
   QuickAssistantEventSchemas &
+  QuietMdEventSchemas &
   ScreenshotEventSchemas &
   ScreenshotChatEventSchemas &
   SelectionEventSchemas &

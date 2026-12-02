@@ -18,6 +18,7 @@ export {
   type QuietSidecarDuplicateInput,
   type QuietSidecarDuplicateResult,
   QuietSidecarError,
+  type QuietSidecarExitDetail,
   type QuietSidecarImportAssetInput,
   type QuietSidecarImportAssetResult,
   type QuietSidecarImportPathsInput,

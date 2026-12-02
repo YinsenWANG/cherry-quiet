@@ -24,7 +24,18 @@ pub(crate) struct ResolvedEntry {
 }
 
 pub(crate) fn is_sqlite_name(s: &str) -> bool {
-    s.trim().to_ascii_lowercase().ends_with(".sqlite")
+    let lower = s.trim().trim_end_matches(['/', '\\']).to_ascii_lowercase();
+    lower.ends_with(".sqlite")
+        || lower.ends_with(".sqlite-wal")
+        || lower.ends_with(".sqlite-shm")
+        || lower.ends_with(".sqlite-journal")
+}
+
+pub(crate) fn is_sqlite_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_sqlite_name)
+        || is_sqlite_name(&path.to_string_lossy())
 }
 
 pub(crate) fn parent_rel_of(rel: &str) -> &str {
@@ -142,7 +153,7 @@ pub(crate) fn resolve_folder(
     Ok(Some(entry))
 }
 
-fn dir_contains_sqlite_on_disk(dir: &Path) -> bool {
+pub(crate) fn dir_contains_sqlite_on_disk(dir: &Path) -> bool {
     let Ok(rd) = fs::read_dir(dir) else {
         return false;
     };
@@ -150,9 +161,6 @@ fn dir_contains_sqlite_on_disk(dir: &Path) -> bool {
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        if name.starts_with('.') {
-            continue;
-        }
         let Ok(ft) = entry.file_type() else {
             continue;
         };
@@ -160,6 +168,11 @@ fn dir_contains_sqlite_on_disk(dir: &Path) -> bool {
             continue;
         }
         if ft.is_dir() {
+            if matches!(name.as_str(), ".quiet" | ".git" | ".trash" | ".assets")
+                || name.starts_with('.')
+            {
+                continue;
+            }
             if dir_contains_sqlite_on_disk(&entry.path()) {
                 return true;
             }
@@ -275,6 +288,7 @@ fn check_tree_replay_receipt(
         ok: true,
         id: receipt.doc_id.clone(),
         path: receipt.path.clone(),
+        rel: None,
         sha256: receipt.sha256.clone(),
         op_id: Some(op_id.to_string()),
         replayed: Some(true),
@@ -286,6 +300,7 @@ fn check_tree_replay_receipt(
         trashed: receipt.trashed,
         asset: receipt.asset.clone(),
         duplicate: Default::default(),
+        import: Default::default(),
     }))
 }
 
@@ -546,9 +561,18 @@ pub(crate) fn handle_create_folder(req: &Request) -> Result<OkResponse, SidecarE
             save_journal_atomic(&lib_path, &journal)
                 .map_err(|e| SidecarError::io(format!("write preparing journal: {e}")))?;
 
-            let quiet_id = store
+            let quiet_id = match store
                 .create_folder(title, parent_entry.as_ref().map(|e| e.quiet_id.as_str()))
-                .map_err(|e| SidecarError::from_store_error(e, "create_folder"))?;
+                .map_err(|e| SidecarError::from_store_error(e, "create_folder"))
+            {
+                Ok(qid) => qid,
+                Err(err) => {
+                    if planned_path.symlink_metadata().is_err() {
+                        let _ = remove_file_durable(&journal_path(&lib_path, &op_id));
+                    }
+                    return Err(err);
+                }
+            };
 
             let actual_path = store
                 .folder_dir(Some(&quiet_id))
@@ -587,10 +611,12 @@ pub(crate) fn handle_create_folder(req: &Request) -> Result<OkResponse, SidecarE
     finalize_committed(&mut store, &lib_path, &mut journal, &created_path, "")
         .map_err(|e| e.with_op_id(&op_id))?;
 
+    let created_rel = rel_of(&lib_path, &created_path);
     Ok(OkResponse {
         ok: true,
         id: final_id,
         path: created_path.to_string_lossy().into_owned(),
+        rel: (!created_rel.is_empty()).then_some(created_rel),
         sha256: String::new(),
         op_id: Some(op_id),
         replayed: None,
@@ -602,6 +628,7 @@ pub(crate) fn handle_create_folder(req: &Request) -> Result<OkResponse, SidecarE
         trashed: None,
         asset: Default::default(),
         duplicate: Default::default(),
+        import: Default::default(),
     })
 }
 
@@ -622,9 +649,9 @@ pub(crate) fn handle_rename(req: &Request) -> Result<OkResponse, SidecarError> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| SidecarError::invalid("`title` is required for rename").with_op_id(&op_id))?;
 
-    if is_sqlite_name(new_title) {
+    if is_sqlite_name(id) || is_sqlite_name(new_title) {
         return Err(SidecarError::unsupported_table_op(format!(
-            "refusing to rename target to SQLite table name {new_title:?}"
+            "refusing to rename SQLite table or companion file ({id:?} -> {new_title:?})"
         ))
         .with_op_id(&op_id));
     }
@@ -656,7 +683,14 @@ pub(crate) fn handle_rename(req: &Request) -> Result<OkResponse, SidecarError> {
 
     let (dest_path, final_sha, kind_str, rewritten_docs, mut journal) = store
         .batch(|store| -> Result<(PathBuf, String, String, Vec<String>, OpJournal), SidecarError> {
-            let Some(entry) = resolve_entry(store, &lib_path, id)? else {
+            let resolved = match resolve_entry(store, &lib_path, id)? {
+                Some(e) => Some(e),
+                None => {
+                    let _ = store.list();
+                    resolve_entry(store, &lib_path, id)?
+                }
+            };
+            let Some(entry) = resolved else {
                 return Err(SidecarError::not_found(format!(
                     "entry {id:?} not found in {}",
                     lib_path.display()
@@ -750,9 +784,20 @@ pub(crate) fn handle_rename(req: &Request) -> Result<OkResponse, SidecarError> {
 
             // 5. Phase 1: Rename file/folder on disk + update index + update sidecar-ids.json.
             let (file_moves, dir_moves) = if dest_rel != entry.rel {
-                store
+                match store
                     .relocate_files_only(&[(entry.quiet_id.clone(), dest_rel.clone())])
-                    .map_err(|e| SidecarError::from_store_error(e, "relocate_files_only"))?
+                    .map_err(|e| SidecarError::from_store_error(e, "relocate_files_only"))
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if entry.path.symlink_metadata().is_ok()
+                            && dest_path.symlink_metadata().is_err()
+                        {
+                            let _ = remove_file_durable(&journal_path(&lib_path, &op_id));
+                        }
+                        return Err(err);
+                    }
+                }
             } else {
                 (vec![], vec![])
             };
@@ -821,10 +866,12 @@ pub(crate) fn handle_rename(req: &Request) -> Result<OkResponse, SidecarError> {
     finalize_committed(&mut store, &lib_path, &mut journal, &dest_path, &final_sha)
         .map_err(|e| e.with_op_id(&op_id))?;
 
+    let dest_rel = rel_of(&lib_path, &dest_path);
     Ok(OkResponse {
         ok: true,
         id: id.to_string(),
         path: dest_path.to_string_lossy().into_owned(),
+        rel: (!dest_rel.is_empty()).then_some(dest_rel),
         sha256: final_sha,
         op_id: Some(op_id),
         replayed: None,
@@ -836,6 +883,7 @@ pub(crate) fn handle_rename(req: &Request) -> Result<OkResponse, SidecarError> {
         trashed: None,
         asset: Default::default(),
         duplicate: Default::default(),
+        import: Default::default(),
     })
 }
 
@@ -849,6 +897,12 @@ pub(crate) fn handle_move(req: &Request) -> Result<OkResponse, SidecarError> {
         return Err(SidecarError::invalid("`id` must not be empty"));
     }
     let op_id = validate_op_id(req.op_id.as_deref()).map_err(SidecarError::invalid)?;
+    if is_sqlite_name(id) || req.parent.as_deref().is_some_and(is_sqlite_name) {
+        return Err(SidecarError::unsupported_table_op(format!(
+            "refusing to move SQLite table or companion file {id:?}"
+        ))
+        .with_op_id(&op_id));
+    }
     let lib_path = PathBuf::from(lib_str);
     if !library_initialized(&lib_path) {
         return Err(SidecarError::not_found(format!(
@@ -876,7 +930,14 @@ pub(crate) fn handle_move(req: &Request) -> Result<OkResponse, SidecarError> {
 
     let (dest_path, final_sha, kind_str, rewritten_docs, mut journal) = store
         .batch(|store| -> Result<(PathBuf, String, String, Vec<String>, OpJournal), SidecarError> {
-            let Some(entry) = resolve_entry(store, &lib_path, id)? else {
+            let resolved = match resolve_entry(store, &lib_path, id)? {
+                Some(e) => Some(e),
+                None => {
+                    let _ = store.list();
+                    resolve_entry(store, &lib_path, id)?
+                }
+            };
+            let Some(entry) = resolved else {
                 return Err(SidecarError::not_found(format!(
                     "entry {id:?} not found in {}",
                     lib_path.display()
@@ -976,9 +1037,20 @@ pub(crate) fn handle_move(req: &Request) -> Result<OkResponse, SidecarError> {
 
             // 5. Phase 1: Move files/folders on disk + update index + sidecar-ids.json.
             let (file_moves, dir_moves) = if dest_rel != entry.rel {
-                store
+                match store
                     .relocate_files_only(&[(entry.quiet_id.clone(), dest_rel.clone())])
-                    .map_err(|e| SidecarError::from_store_error(e, "relocate_files_only"))?
+                    .map_err(|e| SidecarError::from_store_error(e, "relocate_files_only"))
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if entry.path.symlink_metadata().is_ok()
+                            && dest_path.symlink_metadata().is_err()
+                        {
+                            let _ = remove_file_durable(&journal_path(&lib_path, &op_id));
+                        }
+                        return Err(err);
+                    }
+                }
             } else {
                 (vec![], vec![])
             };
@@ -1031,10 +1103,12 @@ pub(crate) fn handle_move(req: &Request) -> Result<OkResponse, SidecarError> {
     finalize_committed(&mut store, &lib_path, &mut journal, &dest_path, &final_sha)
         .map_err(|e| e.with_op_id(&op_id))?;
 
+    let dest_rel = rel_of(&lib_path, &dest_path);
     Ok(OkResponse {
         ok: true,
         id: id.to_string(),
         path: dest_path.to_string_lossy().into_owned(),
+        rel: (!dest_rel.is_empty()).then_some(dest_rel),
         sha256: final_sha,
         op_id: Some(op_id),
         replayed: None,
@@ -1046,6 +1120,7 @@ pub(crate) fn handle_move(req: &Request) -> Result<OkResponse, SidecarError> {
         trashed: None,
         asset: Default::default(),
         duplicate: Default::default(),
+        import: Default::default(),
     })
 }
 
@@ -1059,6 +1134,12 @@ pub(crate) fn handle_delete(req: &Request) -> Result<OkResponse, SidecarError> {
         return Err(SidecarError::invalid("`id` must not be empty"));
     }
     let op_id = validate_op_id(req.op_id.as_deref()).map_err(SidecarError::invalid)?;
+    if is_sqlite_name(id) {
+        return Err(SidecarError::unsupported_table_op(format!(
+            "refusing to delete SQLite table or companion file {id:?}"
+        ))
+        .with_op_id(&op_id));
+    }
     let lib_path = PathBuf::from(lib_str);
     if !library_initialized(&lib_path) {
         return Err(SidecarError::not_found(format!(
@@ -1086,7 +1167,14 @@ pub(crate) fn handle_delete(req: &Request) -> Result<OkResponse, SidecarError> {
 
     let (trash_path, source_sha, kind_str, mut journal) = store
         .batch(|store| -> Result<(PathBuf, String, String, OpJournal), SidecarError> {
-            let Some(entry) = resolve_entry(store, &lib_path, id)? else {
+            let resolved = match resolve_entry(store, &lib_path, id)? {
+                Some(e) => Some(e),
+                None => {
+                    let _ = store.list();
+                    resolve_entry(store, &lib_path, id)?
+                }
+            };
+            let Some(entry) = resolved else {
                 return Err(SidecarError::not_found(format!(
                     "entry {id:?} not found in {}",
                     lib_path.display()
@@ -1161,9 +1249,17 @@ pub(crate) fn handle_delete(req: &Request) -> Result<OkResponse, SidecarError> {
                 .map_err(|e| SidecarError::io(format!("write preparing journal: {e}")))?;
 
             // 4. Soft-delete to Quiet's `.quiet/trash/` (NOT hard delete).
-            store
+            if let Err(err) = store
                 .delete(&entry.quiet_id, None)
-                .map_err(|e| SidecarError::from_store_error(e, "store.delete"))?;
+                .map_err(|e| SidecarError::from_store_error(e, "store.delete"))
+            {
+                if entry.path.symlink_metadata().is_ok()
+                    && trash_path.symlink_metadata().is_err()
+                {
+                    let _ = remove_file_durable(&journal_path(&lib_path, &op_id));
+                }
+                return Err(err);
+            }
 
             remove_id_map_entries_for_delete(
                 &lib_path,
@@ -1191,6 +1287,7 @@ pub(crate) fn handle_delete(req: &Request) -> Result<OkResponse, SidecarError> {
         ok: true,
         id: id.to_string(),
         path: trash_path.to_string_lossy().into_owned(),
+        rel: None,
         sha256: source_sha,
         op_id: Some(op_id),
         replayed: None,
@@ -1202,6 +1299,7 @@ pub(crate) fn handle_delete(req: &Request) -> Result<OkResponse, SidecarError> {
         trashed: Some(true),
         asset: Default::default(),
         duplicate: Default::default(),
+        import: Default::default(),
     })
 }
 

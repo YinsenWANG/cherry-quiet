@@ -276,6 +276,15 @@ pub const SIDECAR_TMP_SUFFIX: &str = ".sidecar.tmp";
 /// Atomic file write: hidden exclusive temp file in same directory -> write_all -> fsync file
 /// -> rename -> fsync parent directory. Cleans up temp file on error.
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if crate::tree::is_sqlite_path(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to write protected SQLite table or companion file: {}",
+                path.display()
+            ),
+        ));
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -364,6 +373,15 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()>
 
 /// Remove a file and fsync its parent directory on Unix. Treats NotFound as success.
 pub fn remove_file_durable(path: &Path) -> io::Result<()> {
+    if crate::tree::is_sqlite_path(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to delete protected SQLite table or companion file: {}",
+                path.display()
+            ),
+        ));
+    }
     match fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),

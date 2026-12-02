@@ -152,6 +152,34 @@ export const quietMdHandlers: IpcHandlersFor<typeof quietMdRequestSchemas> = {
     }
     return { canceled: false, paths: filePaths }
   },
+  'quiet_md.pick_asset_paths': async (input) => {
+    const parentWindow = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
+    const options: Electron.OpenDialogOptions =
+      input.kind === 'image'
+        ? {
+            title: t('dialog.open_file'),
+            properties: ['openFile'],
+            filters: [
+              { name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'avif', 'ico'] },
+              { name: t('dialog.all_files'), extensions: ['*'] }
+            ]
+          }
+        : {
+            title: t('dialog.open_file'),
+            properties: ['openFile', 'multiSelections'],
+            filters: [{ name: t('dialog.all_files'), extensions: ['*'] }]
+          }
+    if (input.defaultPath) {
+      options.defaultPath = input.defaultPath
+    }
+    const { canceled, filePaths } = parentWindow
+      ? await dialog.showOpenDialog(parentWindow, options)
+      : await dialog.showOpenDialog(options)
+    if (canceled || filePaths.length === 0) {
+      return { canceled: true, paths: [] }
+    }
+    return { canceled: false, paths: filePaths }
+  },
   'quiet_md.set_library': async (input) => {
     try {
       const libraryPath = await application.get('QuietSidecarService').setLibraryPath(input.libraryPath)

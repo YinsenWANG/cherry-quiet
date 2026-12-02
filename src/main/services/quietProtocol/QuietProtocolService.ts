@@ -13,6 +13,7 @@ const logger = loggerService.withContext('QuietProtocolService')
 
 export const QUIET_PROTOCOL_HOST = 'app'
 export const LIVE_LIBRARY_BUNDLE_PATH = 'live-library.qmdb'
+export const LIVE_ASSET_PREFIX = 'live-asset/'
 
 export const QUIET_SUBPAGE_CSP =
   "default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self'; frame-ancestors 'self' file: http://localhost:* http://127.0.0.1:*; base-uri 'none'; form-action 'none'"
@@ -54,7 +55,18 @@ function isWithinRoot(target: string, rootReal: string): boolean {
 }
 
 function shouldSkipLibraryEntry(relPath: string, name: string): boolean {
-  if (SKIP_FILE_NAMES.has(name) || name.endsWith('.bak') || name.endsWith('.lock')) return true
+  const lower = name.toLowerCase()
+  if (
+    SKIP_FILE_NAMES.has(name) ||
+    lower.endsWith('.bak') ||
+    lower.endsWith('.lock') ||
+    lower.endsWith('.sidecar.tmp') ||
+    lower.endsWith('.sqlite-wal') ||
+    lower.endsWith('.sqlite-shm') ||
+    lower.endsWith('.sqlite-journal')
+  ) {
+    return true
+  }
   if (relPath.startsWith('.quiet/')) {
     const firstSegment = relPath.slice('.quiet/'.length).split('/')[0]
     if (SKIP_QUIET_INTERNAL_ENTRIES.has(firstSegment)) return true
@@ -188,6 +200,58 @@ export async function handleQuietProtocolRequest(
       logger.warn('Failed to pack live quiet library', { liveLibraryRoot: activeLibraryRoot, error })
       return new Response('Internal Server Error', { status: 500 })
     }
+  }
+
+  if (rel.startsWith(LIVE_ASSET_PREFIX)) {
+    const activeLibraryRoot = typeof liveLibraryRoot === 'function' ? liveLibraryRoot() : liveLibraryRoot
+    if (!activeLibraryRoot) {
+      return new Response('Not Found', { status: 404 })
+    }
+    const assetRel = rel.slice(LIVE_ASSET_PREFIX.length).replace(/^\/+/, '')
+    if (!assetRel || assetRel.includes('..') || !assetRel.startsWith('.assets/')) {
+      return new Response('Forbidden', { status: 403 })
+    }
+    let assetsRootReal: string
+    try {
+      assetsRootReal = await fs.promises.realpath(path.join(activeLibraryRoot, '.assets'))
+    } catch {
+      return new Response('Not Found', { status: 404 })
+    }
+    const candidateAsset = path.resolve(activeLibraryRoot, assetRel)
+    let realAsset: string
+    try {
+      realAsset = await fs.promises.realpath(candidateAsset)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return new Response('Not Found', { status: 404 })
+      }
+      return new Response('Internal Server Error', { status: 500 })
+    }
+    if (!isWithinRoot(realAsset, assetsRootReal)) {
+      return new Response('Forbidden', { status: 403 })
+    }
+    let assetStat: fs.Stats
+    try {
+      assetStat = await fs.promises.stat(realAsset)
+    } catch {
+      return new Response('Not Found', { status: 404 })
+    }
+    if (!assetStat.isFile()) {
+      return new Response('Not Found', { status: 404 })
+    }
+    const headers = new Headers({
+      'Content-Type': getQuietMimeType(realAsset),
+      'Content-Length': String(assetStat.size),
+      'Content-Security-Policy': QUIET_SUBPAGE_CSP,
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'no-store'
+    })
+    if (request.method === 'HEAD') {
+      return new Response(null, { status: 200, headers })
+    }
+    const assetBytes = await fs.promises.readFile(realAsset)
+    return new Response(new Uint8Array(assetBytes), { status: 200, headers })
   }
 
   let rootReal: string

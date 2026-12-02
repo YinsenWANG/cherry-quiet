@@ -199,4 +199,35 @@ describe('QuietProtocolService', () => {
     expect(resEmptyDir.status).toBe(200)
     expect(await unpackNames(resEmptyDir)).toContain('EmptyFolder/')
   })
+
+  it('serves live library assets strictly under .assets/ and rejects traversal', async () => {
+    const libDir = path.join(tempDir, 'live-assets-lib')
+    fs.mkdirSync(path.join(libDir, '.assets'), { recursive: true })
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    fs.writeFileSync(path.join(libDir, '.assets', 'abc-sample.png'), pngBytes)
+    fs.writeFileSync(path.join(libDir, 'Secret.md'), 'top secret')
+
+    const okRes = await handleQuietProtocolRequest(
+      new Request('cherry-quiet://app/live-asset/.assets/abc-sample.png?t=1'),
+      bundleRoot,
+      libDir
+    )
+    expect(okRes.status).toBe(200)
+    expect(okRes.headers.get('content-type')).toBe('image/png')
+    expect(Buffer.from(await okRes.arrayBuffer())).toEqual(pngBytes)
+
+    const outsideRes = await handleQuietProtocolRequest(
+      new Request('cherry-quiet://app/live-asset/Secret.md'),
+      bundleRoot,
+      libDir
+    )
+    expect(outsideRes.status).toBe(403)
+
+    const traversalRes = await handleQuietProtocolRequest(
+      new Request('cherry-quiet://app/live-asset/.assets/../Secret.md'),
+      bundleRoot,
+      libDir
+    )
+    expect(traversalRes.status).toBe(403)
+  })
 })

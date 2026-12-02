@@ -23,34 +23,6 @@ pub(crate) fn is_duplicate_journal(j: &OpJournal) -> bool {
     matches!(j.op.as_deref(), Some("duplicate")) || matches!(j.state, JournalState::Copying)
 }
 
-fn dir_contains_sqlite_on_disk(dir: &Path) -> bool {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in rd.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if name.starts_with('.') {
-            continue;
-        }
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        if ft.is_dir() {
-            if dir_contains_sqlite_on_disk(&entry.path()) {
-                return true;
-            }
-        } else if ft.is_file() && is_sqlite_name(&name) {
-            return true;
-        }
-    }
-    false
-}
-
 /// Reject any duplicate operation whose source, subtree, or destination involves `.sqlite` / `DocKind::Table`.
 /// Strictly read-only: never modifies disk.
 fn guard_duplicate_table_op(
@@ -92,7 +64,7 @@ fn guard_duplicate_table_op(
             )));
         }
     }
-    if entry.is_folder && dir_contains_sqlite_on_disk(&entry.path) {
+    if entry.is_folder && tree::dir_contains_sqlite_on_disk(&entry.path) {
         return Err(SidecarError::unsupported_table_op(format!(
             "refusing to duplicate folder {:?} containing a .sqlite file",
             entry.rel
@@ -374,10 +346,12 @@ fn check_active_or_replay_duplicate(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| receipt.doc_id.clone());
 
+    let receipt_rel = rel_of(lib_path, Path::new(&receipt.path));
     Ok(Some(OkResponse {
         ok: true,
         id: result_id,
         path: receipt.path.clone(),
+        rel: (!receipt_rel.is_empty()).then_some(receipt_rel),
         sha256: receipt.sha256.clone(),
         op_id: Some(op_id.to_string()),
         replayed: Some(true),
@@ -389,6 +363,7 @@ fn check_active_or_replay_duplicate(
         trashed: None,
         asset: Default::default(),
         duplicate: receipt.duplicate.clone(),
+        import: Default::default(),
     }))
 }
 
@@ -577,6 +552,13 @@ fn execute_copy_items(
                     SidecarError::from_io(e, &format!("write copy {}", dst_path.display()))
                 })?;
             }
+            let verified_sha = crate::verify_disk_readback(
+                "duplicate",
+                &journal.op_id,
+                &item.dest_rel,
+                &dst_path,
+                &target_sha,
+            )?;
 
             let file_qid = if matches!(item.kind.as_str(), "md" | "doc" | "board") {
                 let _ = store.list();
@@ -588,7 +570,7 @@ fn execute_copy_items(
             } else {
                 String::new()
             };
-            (file_qid, Some(target_sha))
+            (file_qid, Some(verified_sha))
         };
 
         if !dest_id.is_empty() {
@@ -826,6 +808,15 @@ pub(crate) fn handle_duplicate(req: &Request) -> Result<OkResponse, SidecarError
         return Err(SidecarError::invalid("`id` must not be empty"));
     }
     let op_id = validate_op_id(req.op_id.as_deref()).map_err(SidecarError::invalid)?;
+    if is_sqlite_name(id)
+        || req.title.as_deref().is_some_and(is_sqlite_name)
+        || req.parent.as_deref().is_some_and(is_sqlite_name)
+    {
+        return Err(SidecarError::unsupported_table_op(format!(
+            "refusing to duplicate SQLite table or companion file {id:?}"
+        ))
+        .with_op_id(&op_id));
+    }
     let lib_path = PathBuf::from(lib_str);
     if !library_initialized(&lib_path) {
         return Err(SidecarError::not_found(format!(
@@ -1053,10 +1044,12 @@ pub(crate) fn handle_duplicate(req: &Request) -> Result<OkResponse, SidecarError
         .clone()
         .unwrap_or_else(|| id.to_string());
 
+    let dest_rel = rel_of(&lib_path, &dest_root_path);
     Ok(OkResponse {
         ok: true,
         id: root_id,
         path: dest_root_path.to_string_lossy().into_owned(),
+        rel: (!dest_rel.is_empty()).then_some(dest_rel),
         sha256: final_sha,
         op_id: Some(op_id),
         replayed: None,
@@ -1068,6 +1061,7 @@ pub(crate) fn handle_duplicate(req: &Request) -> Result<OkResponse, SidecarError
         trashed: None,
         asset: Default::default(),
         duplicate: dup_fields,
+        import: Default::default(),
     })
 }
 

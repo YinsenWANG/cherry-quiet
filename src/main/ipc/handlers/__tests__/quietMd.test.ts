@@ -274,4 +274,22 @@ describe('quietMdHandlers', () => {
     )
     expect(imported).toMatchObject({ importedCount: 1, rel: 'Note.md' })
   })
+
+  it('picks image or general attachment files via quiet_md.pick_asset_paths', async () => {
+    showOpenDialogMock
+      .mockResolvedValueOnce({ canceled: false, filePaths: ['/tmp/ext/photo.png'] })
+      .mockResolvedValueOnce({ canceled: true, filePaths: [] })
+
+    const picked = await router.dispatch('quiet_md.pick_asset_paths', { kind: 'image', defaultPath: '/tmp/lib-a' }, ctx)
+    expect(picked).toEqual({ canceled: false, paths: ['/tmp/ext/photo.png'] })
+    expect(showOpenDialogMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        defaultPath: '/tmp/lib-a',
+        properties: ['openFile']
+      })
+    )
+
+    const canceled = await router.dispatch('quiet_md.pick_asset_paths', { kind: 'file' }, ctx)
+    expect(canceled).toEqual({ canceled: true, paths: [] })
+  })
 })

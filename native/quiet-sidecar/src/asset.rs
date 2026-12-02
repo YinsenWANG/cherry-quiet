@@ -509,6 +509,8 @@ fn copy_asset_atomic_verified(
         if let Ok(dir) = File::open(parent) {
             let _ = dir.sync_all();
         }
+        // Gate 2: independently read back destination asset from disk after atomic rename.
+        crate::verify_disk_readback_stream("import_asset_file", "", "", dest, expected_sha256)?;
         Ok(total)
     })();
 
@@ -701,10 +703,18 @@ fn write_asset_reference_to_doc(
         }
 
         let updated = append_markdown_reference(&text, reference);
+        let expected_doc_sha = sha256_hex(updated.as_bytes());
         write_bytes_atomic(&entry.path, updated.as_bytes())
             .map_err(|e| SidecarError::io(format!("atomic write {}: {e}", entry.path.display())))?;
+        let verified_sha = crate::verify_disk_readback(
+            "import_asset_doc",
+            "",
+            &entry.rel,
+            &entry.path,
+            &expected_doc_sha,
+        )?;
         let _ = store.list();
-        return Ok((sha256_hex(updated.as_bytes()), true));
+        return Ok((verified_sha, true));
     }
 
     // DocxXML (`.xml`) document path: append Image or File block via `Store::save`.
@@ -921,6 +931,7 @@ fn check_asset_replay_or_active(
         ok: true,
         id: receipt.doc_id.clone(),
         path: asset_path,
+        rel: None,
         sha256: asset_sha,
         op_id: Some(op_id.to_string()),
         replayed: Some(true),
@@ -932,6 +943,7 @@ fn check_asset_replay_or_active(
         trashed: None,
         asset: asset_fields,
         duplicate: Default::default(),
+        import: Default::default(),
     }))
 }
 
@@ -945,6 +957,12 @@ pub(crate) fn handle_import_asset(req: &Request) -> Result<OkResponse, SidecarEr
         return Err(SidecarError::invalid("`id` (target document) must not be empty"));
     }
     let op_id = validate_op_id(req.op_id.as_deref()).map_err(SidecarError::invalid)?;
+    if tree::is_sqlite_name(doc_id) {
+        return Err(SidecarError::unsupported_table_op(format!(
+            "cannot import asset into SQLite table or companion file {doc_id:?}"
+        ))
+        .with_op_id(&op_id));
+    }
 
     let raw_source = req
         .source_path
@@ -1232,6 +1250,7 @@ pub(crate) fn handle_import_asset(req: &Request) -> Result<OkResponse, SidecarEr
         ok: true,
         id: doc_id.to_string(),
         path: asset_path_str.clone(),
+        rel: None,
         sha256: asset_sha256.clone(),
         op_id: Some(op_id),
         replayed: None,
@@ -1252,6 +1271,7 @@ pub(crate) fn handle_import_asset(req: &Request) -> Result<OkResponse, SidecarEr
             deduplicated: Some(outcome.deduplicated),
         },
         duplicate: Default::default(),
+        import: Default::default(),
     })
 }
 

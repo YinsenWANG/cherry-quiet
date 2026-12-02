@@ -3,14 +3,16 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { IpcError } from '@shared/ipc/errors/IpcError'
 
-const { requestMock } = vi.hoisted(() => ({
-  requestMock: vi.fn()
+const { requestMock, onMock, eventHandlers } = vi.hoisted(() => ({
+  requestMock: vi.fn(),
+  onMock: vi.fn(),
+  eventHandlers: new Map<string, (payload: unknown) => void>()
 }))
 
 vi.mock('@renderer/ipc', () => ({
   ipcApi: {
     request: requestMock,
-    on: vi.fn()
+    on: onMock
   }
 }))
 
@@ -49,6 +51,13 @@ function makeStatus(libraryPath = '/Users/tester/Documents/LibA') {
 describe('QuietMdPage hosted bridge and UI', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    eventHandlers.clear()
+    onMock.mockImplementation((event: string, cb: (payload: unknown) => void) => {
+      eventHandlers.set(event, cb)
+      return () => {
+        eventHandlers.delete(event)
+      }
+    })
     requestMock.mockImplementation(async (route: string) => {
       if (route === 'quiet_md.status') {
         return makeStatus()
@@ -274,18 +283,36 @@ describe('QuietMdPage hosted bridge and UI', () => {
     expect(container.querySelector('[data-ui="quiet-md.error-notice"]')).toBeNull()
   })
 
-  it('propagates CONFLICT_MODIFIED and SIDECAR_NOT_RUNNING errors via dismissible error notice', async () => {
-    const errors = [
-      new IpcError('CONFLICT_MODIFIED', 'sha256 mismatch'),
-      new IpcError('SIDECAR_NOT_RUNNING', 'sidecar process exited')
-    ]
-    let call = 0
-    requestMock.mockImplementation(async (route: string) => {
+  it('renders conflict banner with Save Copy, Reload Disk, and Keep Draft actions on CONFLICT_MODIFIED and shows error notice for SIDECAR_NOT_RUNNING', async () => {
+    let saveCall = 0
+    requestMock.mockImplementation(async (route: string, input?: Record<string, unknown>) => {
       if (route === 'quiet_md.status') {
         return makeStatus()
       }
       if (route === 'quiet_md.save_doc') {
-        throw errors[call++]
+        saveCall += 1
+        if (saveCall === 1) {
+          throw new IpcError('CONFLICT_MODIFIED', 'sha256 mismatch')
+        }
+        if (input && !input.expectedSha256) {
+          return {
+            id: String(input.id),
+            path: '/Users/tester/Documents/LibA/Note 冲突副本.md',
+            rel: 'Note 冲突副本.md',
+            sha256: 'copysha256'
+          }
+        }
+        throw new IpcError('SIDECAR_NOT_RUNNING', 'sidecar process exited')
+      }
+      if (route === 'quiet_md.read_doc') {
+        return {
+          id: 'doc-1',
+          path: '/Users/tester/Documents/LibA/Note.md',
+          sha256: 'disk-v2-sha',
+          title: 'Note',
+          kind: 'md',
+          body: '# Note\n\nDisk V2\n'
+        }
       }
       throw new Error(`Unexpected route ${route}`)
     })
@@ -302,7 +329,9 @@ describe('QuietMdPage hosted bridge and UI', () => {
       kind: 'save',
       reqId: 'wsave-conflict',
       id: 'doc-1',
-      body: 'conflicting edit\n',
+      title: 'Note',
+      docKind: 'md',
+      body: '# Note\n\nLocal draft\n',
       expectedSha: 'stale-sha'
     })
 
@@ -319,17 +348,49 @@ describe('QuietMdPage hosted bridge and UI', () => {
       )
     })
 
-    const notice = container.querySelector('[data-ui="quiet-md.error-notice"]')
-    expect(notice).not.toBeNull()
-    expect(notice?.getAttribute('data-save-status')).toBe('failed')
-    expect(notice?.getAttribute('data-save-code')).toBe('CONFLICT_MODIFIED')
+    const banner = container.querySelector('[data-ui="quiet-md.conflict-banner"]')
+    expect(banner).not.toBeNull()
+    const saveCopyBtn = container.querySelector('[data-ui="quiet-md.conflict-save-copy"]') as HTMLButtonElement
+    const reloadBtn = container.querySelector('[data-ui="quiet-md.conflict-reload"]') as HTMLButtonElement
+    const keepBtn = container.querySelector('[data-ui="quiet-md.conflict-keep-draft"]') as HTMLButtonElement
+    expect(saveCopyBtn).not.toBeNull()
+    expect(reloadBtn).not.toBeNull()
+    expect(keepBtn).not.toBeNull()
 
-    // Dismissing clears the floating error notice.
-    const closeBtn = notice?.querySelector('button')
-    expect(closeBtn).not.toBeNull()
-    fireEvent.click(closeBtn as HTMLButtonElement)
-    expect(container.querySelector('[data-ui="quiet-md.error-notice"]')).toBeNull()
+    // 1. Click "Save as Copy" -> writes real copy via sidecar (no expectedSha256) and posts adopt_copy
+    fireEvent.click(saveCopyBtn)
+    await waitFor(() => {
+      expect(container.querySelector('[data-ui="quiet-md.conflict-copy-saved"]')).not.toBeNull()
+    })
+    expect(postMessageSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'adopt_copy',
+        rel: 'Note 冲突副本.md',
+        sha256: 'copysha256',
+        body: '# Note\n\nLocal draft\n'
+      }),
+      QUIET_IFRAME_ORIGIN
+    )
 
+    // 2. Click "Reload Disk Version" -> calls quiet_md.read_doc and posts reload_doc, dismissing banner
+    fireEvent.click(reloadBtn)
+    await waitFor(() => {
+      expect(container.querySelector('[data-ui="quiet-md.conflict-banner"]')).toBeNull()
+    })
+    expect(postMessageSpy).toHaveBeenCalledWith(
+      {
+        kind: 'reload_doc',
+        id: 'doc-1',
+        path: '/Users/tester/Documents/LibA/Note.md',
+        sha256: 'disk-v2-sha',
+        title: 'Note',
+        kindName: 'md',
+        body: '# Note\n\nDisk V2\n'
+      },
+      QUIET_IFRAME_ORIGIN
+    )
+
+    // 3. Non-conflict failure still surfaces floating error notice
     dispatchIframeMessage(iframe, QUIET_IFRAME_ORIGIN, {
       kind: 'save',
       reqId: 'wsave-down',
@@ -354,6 +415,128 @@ describe('QuietMdPage hosted bridge and UI', () => {
     const notice2 = container.querySelector('[data-ui="quiet-md.error-notice"]')
     expect(notice2?.getAttribute('data-save-status')).toBe('failed')
     expect(notice2?.getAttribute('data-save-code')).toBe('SIDECAR_NOT_RUNNING')
+  })
+
+  it('bridges duplicate, pick_asset, and sidecar_recovered events without unmounting the iframe', async () => {
+    requestMock.mockImplementation(async (route: string) => {
+      if (route === 'quiet_md.status') {
+        return makeStatus('/tmp/lib-a')
+      }
+      if (route === 'quiet_md.duplicate') {
+        return {
+          id: 'dup-id-1',
+          path: '/tmp/lib-a/Note 副本.md',
+          rel: 'Note 副本.md',
+          sha256: 'dupsha'
+        }
+      }
+      if (route === 'quiet_md.pick_asset_paths') {
+        return { canceled: false, paths: ['/tmp/ext/pic.png'] }
+      }
+      if (route === 'quiet_md.import_asset') {
+        return {
+          id: 'doc-1',
+          path: '/tmp/lib-a/.assets/abc-pic.png',
+          assetPath: '/tmp/lib-a/.assets/abc-pic.png',
+          assetRel: '.assets/abc-pic.png',
+          docRelAsset: '.assets/abc-pic.png',
+          assetSha256: 'assetsha',
+          docPath: '/tmp/lib-a/Note.md',
+          docSha256: 'docsha-after-asset',
+          reference: '![pic.png](.assets/abc-pic.png)',
+          deduplicated: false
+        }
+      }
+      if (route === 'quiet_md.read_doc') {
+        return {
+          id: 'doc-1',
+          path: '/tmp/lib-a/Note.md',
+          sha256: 'docsha-after-asset',
+          title: 'Note',
+          kind: 'md',
+          body: '# Note\n\n![pic.png](.assets/abc-pic.png)\n'
+        }
+      }
+      throw new Error(`Unexpected route ${route}`)
+    })
+
+    const { container } = render(<QuietMdPage />)
+    const iframe = await waitFor(() => {
+      const el = container.querySelector('iframe')
+      expect(el).not.toBeNull()
+      return el as HTMLIFrameElement
+    })
+    const initialSrc = iframe.src
+    const postMessageSpy = vi.spyOn(iframe.contentWindow as Window, 'postMessage')
+
+    // Duplicate bridge
+    dispatchIframeMessage(iframe, QUIET_IFRAME_ORIGIN, {
+      kind: 'duplicate',
+      reqId: 'wdup-1',
+      id: 'doc-1',
+      title: 'Note 副本',
+      destId: 'dup-id-1'
+    })
+    await waitFor(() => {
+      expect(postMessageSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: 'tree_result',
+          reqId: 'wdup-1',
+          op: 'duplicate',
+          ok: true,
+          id: 'dup-id-1',
+          rel: 'Note 副本.md'
+        }),
+        QUIET_IFRAME_ORIGIN
+      )
+    })
+
+    // Pick asset bridge
+    dispatchIframeMessage(iframe, QUIET_IFRAME_ORIGIN, {
+      kind: 'pick_asset',
+      reqId: 'wasset-1',
+      id: 'doc-1',
+      assetKind: 'image',
+      expectedSha: 'oldsha'
+    })
+    await waitFor(() => {
+      expect(postMessageSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: 'pick_asset_result',
+          reqId: 'wasset-1',
+          canceled: false,
+          ok: true,
+          docSha256: 'docsha-after-asset',
+          docBody: '# Note\n\n![pic.png](.assets/abc-pic.png)\n'
+        }),
+        QUIET_IFRAME_ORIGIN
+      )
+    })
+
+    // Sidecar recovered broadcast forwards to iframe without reloading iframe
+    const recoveredCb = eventHandlers.get('quiet_md.sidecar_recovered')
+    expect(recoveredCb).toBeDefined()
+    recoveredCb?.({
+      pid: 9999,
+      libraryPath: '/tmp/lib-a',
+      reason: 'unexpected_exit',
+      scanned: 1,
+      recovered: 1,
+      conflicts: 0,
+      items: [{ op_id: 'op-1', doc_id: 'doc-1', action: 'committed', sha256: 'recsha' }]
+    })
+
+    await waitFor(() => {
+      expect(postMessageSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: 'sidecar_recovered',
+          pid: 9999,
+          recovered: 1
+        }),
+        QUIET_IFRAME_ORIGIN
+      )
+    })
+    expect((container.querySelector('iframe') as HTMLIFrameElement).src).toBe(initialSrc)
   })
 
   it('forwards tree ops (rename) and propagates UNSUPPORTED_TABLE_OP without showing saved', async () => {

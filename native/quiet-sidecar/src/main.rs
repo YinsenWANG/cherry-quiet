@@ -1,6 +1,7 @@
 mod asset;
 mod duplicate;
 mod format;
+mod import;
 mod journal;
 mod locks;
 mod tree;
@@ -22,6 +23,7 @@ use fdl_core::store::{DocKind, INTERNAL, Store, file_name_for};
 use fdl_core::whiteboard::Board;
 use serde::{Deserialize, Serialize};
 
+use crate::import::ImportResultFields;
 use crate::journal::{
     AssetResultFields, DuplicateResultFields, JournalState, OpJournal, OpReceipt, RecoveryItem,
     RecoveryReport, cleanup_stale_tmp_files, host_ops_dir, journal_path, list_journal_files,
@@ -62,6 +64,10 @@ pub(crate) struct Request {
     dest_id: Option<String>,
     #[serde(default)]
     now_ms: Option<u64>,
+    #[serde(default)]
+    paths: Option<Vec<String>>,
+    #[serde(default, alias = "importKind")]
+    import_kind: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -69,6 +75,8 @@ pub(crate) struct OkResponse {
     pub(crate) ok: bool,
     pub(crate) id: String,
     pub(crate) path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) rel: Option<String>,
     pub(crate) sha256: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) op_id: Option<String>,
@@ -90,6 +98,8 @@ pub(crate) struct OkResponse {
     pub(crate) asset: AssetResultFields,
     #[serde(flatten)]
     pub(crate) duplicate: DuplicateResultFields,
+    #[serde(flatten)]
+    pub(crate) import: ImportResultFields,
 }
 
 #[derive(Debug, Serialize)]
@@ -191,6 +201,14 @@ impl SidecarError {
         }
     }
 
+    pub(crate) fn write_verify_failed(msg: impl Into<String>) -> Self {
+        Self {
+            code: "WRITE_VERIFY_FAILED",
+            message: msg.into(),
+            op_id: None,
+        }
+    }
+
     pub(crate) fn invalid(msg: impl Into<String>) -> Self {
         Self {
             code: "INVALID_REQUEST",
@@ -282,7 +300,7 @@ fn detect_doc_kind(
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or_default();
-    if store.kind(quiet_id) == DocKind::Table || ext.eq_ignore_ascii_case("sqlite") {
+    if store.kind(quiet_id) == DocKind::Table || tree::is_sqlite_path(file_path) {
         return Err(SidecarError::unsupported_table_op(format!(
             "SQLite table {} is not supported by sidecar",
             file_path.display()
@@ -379,16 +397,16 @@ fn resolve_doc(
 }
 
 fn detect_doc_kind_from_path(file_path: &Path) -> Option<Result<ReqKind, SidecarError>> {
-    let ext = file_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default();
-    if ext.eq_ignore_ascii_case("sqlite") {
+    if tree::is_sqlite_path(file_path) {
         return Some(Err(SidecarError::unsupported_table_op(format!(
             "SQLite table {} is not supported by sidecar",
             file_path.display()
         ))));
     }
+    let ext = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
     if ext.eq_ignore_ascii_case("excalidraw") {
         return Some(Ok(ReqKind::Board));
     }
@@ -495,6 +513,179 @@ fn snapshot_markdown_before_overwrite(
             "warn: markdown history snapshot failed for quiet_id={quiet_id}: {err}"
         ));
     }
+}
+
+/// Gate 2: independently read back a persisted file from disk and verify its SHA-256 matches
+/// the expected written digest before any write path may return `ok: true`.
+pub(crate) fn verify_disk_readback(
+    op: &str,
+    op_id: &str,
+    doc_id: &str,
+    path: &Path,
+    expected_sha256: &str,
+) -> Result<String, SidecarError> {
+    let expected_lower = expected_sha256.trim().to_ascii_lowercase();
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            let se = SidecarError::from_io(e, &format!("readback verify {}", path.display()))
+                .with_op_id(op_id);
+            let log_line = serde_json::json!({
+                "event": "readback_verify",
+                "ok": false,
+                "code": se.code,
+                "op": op,
+                "op_id": op_id,
+                "doc_id": doc_id,
+                "path": path.to_string_lossy(),
+                "expected_sha256": expected_lower,
+                "actual_sha256": serde_json::Value::Null,
+                "error": se.message,
+            });
+            log_stderr_line(&log_line.to_string());
+            return Err(se);
+        }
+    };
+    let actual_sha = sha256_hex(&bytes);
+    if !actual_sha.eq_ignore_ascii_case(&expected_lower) {
+        let msg = format!(
+            "post-write readback verification failed for {doc_id:?} at {}: expected sha256 {expected_lower}, read back {actual_sha}",
+            path.display()
+        );
+        let log_line = serde_json::json!({
+            "event": "readback_verify",
+            "ok": false,
+            "code": "WRITE_VERIFY_FAILED",
+            "op": op,
+            "op_id": op_id,
+            "doc_id": doc_id,
+            "path": path.to_string_lossy(),
+            "expected_sha256": expected_lower,
+            "actual_sha256": actual_sha,
+            "bytes": bytes.len(),
+            "error": msg,
+        });
+        log_stderr_line(&log_line.to_string());
+        return Err(SidecarError::write_verify_failed(msg).with_op_id(op_id));
+    }
+    let log_line = serde_json::json!({
+        "event": "readback_verify",
+        "ok": true,
+        "op": op,
+        "op_id": op_id,
+        "doc_id": doc_id,
+        "path": path.to_string_lossy(),
+        "expected_sha256": expected_lower,
+        "actual_sha256": actual_sha,
+        "bytes": bytes.len(),
+    });
+    log_stderr_line(&log_line.to_string());
+    Ok(actual_sha)
+}
+
+/// Streaming variant of [`verify_disk_readback`] for large asset files (up to 100 MiB).
+pub(crate) fn verify_disk_readback_stream(
+    op: &str,
+    op_id: &str,
+    doc_id: &str,
+    path: &Path,
+    expected_sha256: &str,
+) -> Result<String, SidecarError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let expected_lower = expected_sha256.trim().to_ascii_lowercase();
+    let mut file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            let se = SidecarError::from_io(e, &format!("readback verify {}", path.display()))
+                .with_op_id(op_id);
+            let log_line = serde_json::json!({
+                "event": "readback_verify",
+                "ok": false,
+                "code": se.code,
+                "op": op,
+                "op_id": op_id,
+                "doc_id": doc_id,
+                "path": path.to_string_lossy(),
+                "expected_sha256": expected_lower,
+                "actual_sha256": serde_json::Value::Null,
+                "error": se.message,
+            });
+            log_stderr_line(&log_line.to_string());
+            return Err(se);
+        }
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                total = total.saturating_add(n as u64);
+            }
+            Err(e) => {
+                let se = SidecarError::from_io(e, &format!("readback verify {}", path.display()))
+                    .with_op_id(op_id);
+                let log_line = serde_json::json!({
+                    "event": "readback_verify",
+                    "ok": false,
+                    "code": se.code,
+                    "op": op,
+                    "op_id": op_id,
+                    "doc_id": doc_id,
+                    "path": path.to_string_lossy(),
+                    "expected_sha256": expected_lower,
+                    "actual_sha256": serde_json::Value::Null,
+                    "error": se.message,
+                });
+                log_stderr_line(&log_line.to_string());
+                return Err(se);
+            }
+        }
+    }
+    let digest = hasher.finalize();
+    let mut actual_sha = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut actual_sha, "{b:02x}");
+    }
+    if !actual_sha.eq_ignore_ascii_case(&expected_lower) {
+        let msg = format!(
+            "post-write readback verification failed for {doc_id:?} at {}: expected sha256 {expected_lower}, read back {actual_sha}",
+            path.display()
+        );
+        let log_line = serde_json::json!({
+            "event": "readback_verify",
+            "ok": false,
+            "code": "WRITE_VERIFY_FAILED",
+            "op": op,
+            "op_id": op_id,
+            "doc_id": doc_id,
+            "path": path.to_string_lossy(),
+            "expected_sha256": expected_lower,
+            "actual_sha256": actual_sha,
+            "bytes": total,
+            "error": msg,
+        });
+        log_stderr_line(&log_line.to_string());
+        return Err(SidecarError::write_verify_failed(msg).with_op_id(op_id));
+    }
+    let log_line = serde_json::json!({
+        "event": "readback_verify",
+        "ok": true,
+        "op": op,
+        "op_id": op_id,
+        "doc_id": doc_id,
+        "path": path.to_string_lossy(),
+        "expected_sha256": expected_lower,
+        "actual_sha256": actual_sha,
+        "bytes": total,
+    });
+    log_stderr_line(&log_line.to_string());
+    Ok(actual_sha)
 }
 
 /// Optional test-only delay hook for deterministic crash-recovery tests (`kill -9` mid-flight).
@@ -941,6 +1132,7 @@ fn check_replay_receipt(
         ok: true,
         id: receipt.doc_id.clone(),
         path: receipt.path.clone(),
+        rel: None,
         sha256: receipt.sha256.clone(),
         op_id: Some(op_id.to_string()),
         replayed: Some(true),
@@ -952,6 +1144,7 @@ fn check_replay_receipt(
         trashed: receipt.trashed,
         asset: receipt.asset.clone(),
         duplicate: Default::default(),
+        import: Default::default(),
     }))
 }
 
@@ -1476,10 +1669,21 @@ fn recover_single_op(
                             );
                             save_id_map_atomic(lib_path, &map)?;
 
-                            let disk_bytes = fs::read(&actual_path).map_err(|e| {
-                                SidecarError::from_io(e, &format!("read {}", actual_path.display()))
-                            })?;
-                            let actual_sha = sha256_hex(&disk_bytes);
+                            let expected_create_sha = compute_planned_sha256(
+                                lib_path,
+                                &actual_path,
+                                kind,
+                                &title,
+                                &body_text,
+                                None,
+                            );
+                            let actual_sha = verify_disk_readback(
+                                "recover_create",
+                                &op_id,
+                                &doc_id,
+                                &actual_path,
+                                &expected_create_sha,
+                            )?;
 
                             journal.state = JournalState::BodyCommitted;
                             journal.payload_sha256 = actual_sha.clone();
@@ -1761,7 +1965,7 @@ fn recover_single_op(
                                         .filter(|s| !s.is_empty())
                                 });
 
-                            match kind {
+                            let expected_redo_sha = match kind {
                                 ReqKind::Md => {
                                     let file_stem = file_path
                                         .file_stem()
@@ -1782,6 +1986,7 @@ fn recover_single_op(
                                             &body_text,
                                             &cur_bytes,
                                         );
+                                        let exp = sha256_hex(&final_bytes);
                                         if final_bytes != cur_bytes {
                                             write_bytes_atomic(&file_path, &final_bytes).map_err(
                                                 |e| {
@@ -1798,6 +2003,7 @@ fn recover_single_op(
                                                 fdl_core::time::now_ms(),
                                             );
                                         }
+                                        exp
                                     } else {
                                         let existing_doc = store
                                             .load_for_edit(&quiet_id, false)
@@ -1821,6 +2027,13 @@ fn recover_single_op(
                                             .map(str::to_string)
                                             .unwrap_or_else(|| existing_doc.title.text.clone());
 
+                                        let exp = sha256_hex(&render_markdown_save_bytes(
+                                            lib_path,
+                                            &file_path,
+                                            &effective_title,
+                                            &body_text,
+                                            &recheck_bytes,
+                                        ));
                                         let new_doc = markdown::parse_file(
                                             &body_text,
                                             &effective_title,
@@ -1829,6 +2042,7 @@ fn recover_single_op(
                                         store.save(&quiet_id, &new_doc).map_err(|e| {
                                             SidecarError::from_store_error(e, "redo store.save")
                                         })?;
+                                        exp
                                     }
                                 }
                                 ReqKind::Doc | ReqKind::Board => {
@@ -1840,6 +2054,7 @@ fn recover_single_op(
                                             &body_text,
                                             req_title_opt,
                                         )?;
+                                    let exp = sha256_hex(&final_bytes);
                                     if final_bytes != cur_bytes {
                                         write_bytes_atomic(&file_path, &final_bytes).map_err(
                                             |e| {
@@ -1854,8 +2069,9 @@ fn recover_single_op(
                                     if title_changed && !effective_title.is_empty() {
                                         let _ = store.follow_name(&quiet_id, &effective_title);
                                     }
+                                    exp
                                 }
-                            }
+                            };
 
                             let updated_path = store.file_path(&quiet_id).ok_or_else(|| {
                                 SidecarError::io(format!(
@@ -1871,13 +2087,13 @@ fn recover_single_op(
                                 Some(&quiet_id),
                             )?;
 
-                            let final_bytes = fs::read(&updated_path).map_err(|e| {
-                                SidecarError::from_io(
-                                    e,
-                                    &format!("read back {}", updated_path.display()),
-                                )
-                            })?;
-                            let actual_sha = sha256_hex(&final_bytes);
+                            let actual_sha = verify_disk_readback(
+                                "recover_save",
+                                &op_id,
+                                &doc_id,
+                                &updated_path,
+                                &expected_redo_sha,
+                            )?;
 
                             journal.state = JournalState::BodyCommitted;
                             journal.payload_sha256 = actual_sha.clone();
@@ -2142,6 +2358,7 @@ pub(crate) fn recovery_item_to_response(item: RecoveryItem) -> Result<OkResponse
             .filter(|s| !s.is_empty())
             .unwrap_or(item.doc_id),
         path: item.path.unwrap_or_default(),
+        rel: None,
         sha256: item.sha256.unwrap_or_default(),
         op_id: Some(item.op_id),
         replayed: Some(true),
@@ -2153,6 +2370,7 @@ pub(crate) fn recovery_item_to_response(item: RecoveryItem) -> Result<OkResponse
         trashed: None,
         asset: item.asset,
         duplicate: item.duplicate,
+        import: Default::default(),
     })
 }
 
@@ -2179,6 +2397,23 @@ fn check_idempotent_or_recover_active(
                 existing_journal.doc_id
             ))
             .with_op_id(op_id));
+        }
+        // Gate 1: freeze the original baseline in the journal — never allow a replay to swap in a
+        // freshly re-read baseline SHA-256.
+        if let (Some(orig_exp), Some(req_exp)) = (
+            existing_journal
+                .expected_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            expected_lower,
+        ) {
+            if !orig_exp.eq_ignore_ascii_case(req_exp) {
+                return Err(SidecarError::conflict_modified(format!(
+                    "op_id {op_id:?} already has active journal frozen at original expected_sha256 {orig_exp}, refusing re-baselined expected_sha256 {req_exp}"
+                ))
+                .with_op_id(op_id));
+            }
         }
         let mut store = Store::open_for_tools(lib_path.to_path_buf())
             .map_err(|e| SidecarError::from_store_error(e, "open library").with_op_id(op_id))?;
@@ -2214,9 +2449,9 @@ fn handle_create(req: &Request) -> Result<OkResponse, SidecarError> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| SidecarError::invalid("`title` is required for create").with_op_id(&op_id))?;
-    if tree::is_sqlite_name(title) {
+    if tree::is_sqlite_name(id) || tree::is_sqlite_name(title) {
         return Err(SidecarError::unsupported_table_op(format!(
-            "refusing to create SQLite table document {title:?}"
+            "refusing to create SQLite table or companion file ({id:?}, {title:?})"
         ))
         .with_op_id(&op_id));
     }
@@ -2327,7 +2562,7 @@ fn handle_create(req: &Request) -> Result<OkResponse, SidecarError> {
 
             // 4. Write document atomically (lossless raw write for DocxXML / Board JSON).
             let parent_qid = parent_entry.as_ref().map(|e| e.quiet_id.as_str());
-            let (quiet_id, actual_path) = create_doc_in_batch(
+            let (quiet_id, actual_path) = match create_doc_in_batch(
                 store,
                 &lib_path,
                 kind,
@@ -2335,7 +2570,15 @@ fn handle_create(req: &Request) -> Result<OkResponse, SidecarError> {
                 body,
                 parent_qid,
                 &planned_path,
-            )?;
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if planned_path.symlink_metadata().is_err() {
+                        let _ = remove_file_durable(&journal_path(&lib_path, &op_id));
+                    }
+                    return Err(err);
+                }
+            };
 
             // 5. Persist external `id` -> `quiet_id` mapping while holding Store's batch lock.
             let mut map = load_id_map(&lib_path)?;
@@ -2349,11 +2592,12 @@ fn handle_create(req: &Request) -> Result<OkResponse, SidecarError> {
             );
             save_id_map_atomic(&lib_path, &map)?;
 
-            // 6. Read back actual bytes written and advance journal -> `body_committed`.
-            let disk_bytes = fs::read(&actual_path).map_err(|e| {
-                SidecarError::from_io(e, &format!("read back {}", actual_path.display()))
-            })?;
-            let actual_sha = sha256_hex(&disk_bytes);
+            maybe_test_hold_stage("after_write");
+
+            // 6. Gate 2: independently read back disk bytes and verify SHA-256 matches planned digest
+            //    before advancing journal -> `body_committed`.
+            let actual_sha =
+                verify_disk_readback("create", &op_id, id, &actual_path, &planned_sha256)?;
 
             journal.state = JournalState::BodyCommitted;
             journal.payload_sha256 = actual_sha.clone();
@@ -2372,10 +2616,12 @@ fn handle_create(req: &Request) -> Result<OkResponse, SidecarError> {
     finalize_committed(&mut store, &lib_path, &mut journal, &created_path, &actual_sha256)
         .map_err(|e| e.with_op_id(&op_id))?;
 
+    let created_rel = rel_of(&lib_path, &created_path);
     Ok(OkResponse {
         ok: true,
         id: id.to_string(),
         path: created_path.to_string_lossy().into_owned(),
+        rel: (!created_rel.is_empty()).then_some(created_rel),
         sha256: actual_sha256,
         op_id: Some(op_id),
         replayed: None,
@@ -2387,6 +2633,7 @@ fn handle_create(req: &Request) -> Result<OkResponse, SidecarError> {
         trashed: None,
         asset: Default::default(),
         duplicate: Default::default(),
+        import: Default::default(),
     })
 }
 
@@ -2468,21 +2715,14 @@ fn handle_save_with_rename(
                         .map(str::to_string)
                         .unwrap_or_else(|| existing_doc.title.text.clone());
                     let title_changed = effective_title != existing_doc.title.text;
-                    let planned_path_tmp = if title_changed {
-                        let parent = file_path.parent().unwrap_or(lib_path);
-                        parent.join(format!("{}.{}", file_name_for(&effective_title), kind.ext()))
-                    } else {
-                        file_path.clone()
-                    };
-                    let disk_text = std::str::from_utf8(&recheck_bytes).ok();
-                    let planned_sha256 = compute_planned_sha256(
+                    let planned_bytes = render_markdown_save_bytes(
                         lib_path,
-                        &planned_path_tmp,
-                        kind,
+                        &file_path,
                         &effective_title,
                         body,
-                        disk_text,
+                        &recheck_bytes,
                     );
+                    let planned_sha256 = sha256_hex(&planned_bytes);
                     (effective_title, title_changed, planned_sha256, None)
                 }
                 ReqKind::Doc | ReqKind::Board => {
@@ -2518,7 +2758,7 @@ fn handle_save_with_rename(
                 doc_id: id.to_string(),
                 kind: kind.as_str().to_string(),
                 expected_sha256: Some(expected_lower.to_string()),
-                payload_sha256: planned_sha256,
+                payload_sha256: planned_sha256.clone(),
                 planned_path: planned_path.to_string_lossy().into_owned(),
                 state: JournalState::Preparing,
                 started_at: now.clone(),
@@ -2543,6 +2783,17 @@ fn handle_save_with_rename(
                 .map_err(|e| SidecarError::io(format!("write preparing journal: {e}")))?;
 
             maybe_test_hold_stage("preparing");
+
+            // Gate 1: re-verify frozen baseline right before touching disk (protects delayed saves).
+            let prewrite_bytes = fs::read(&file_path).map_err(|e| {
+                SidecarError::from_io(e, &format!("recheck {}", file_path.display()))
+            })?;
+            let prewrite_sha = sha256_hex(&prewrite_bytes);
+            if prewrite_sha != expected_lower {
+                return Err(SidecarError::conflict_modified(format!(
+                    "document {id:?} was modified before write: expected {expected_lower}, actual {prewrite_sha}; journal preserved"
+                )));
+            }
 
             // 4. Atomic write + title-following rename.
             let snapshot_ms = req.now_ms.unwrap_or_else(fdl_core::time::now_ms);
@@ -2575,11 +2826,12 @@ fn handle_save_with_rename(
 
             ensure_id_map_entry(store, lib_path, id, &updated_path, Some(&quiet_id))?;
 
-            // 5. Read back actual bytes written and advance journal -> `body_committed`.
-            let final_bytes = fs::read(&updated_path).map_err(|e| {
-                SidecarError::from_io(e, &format!("read back {}", updated_path.display()))
-            })?;
-            let actual_sha = sha256_hex(&final_bytes);
+            maybe_test_hold_stage("after_write");
+
+            // 5. Gate 2: independently read back disk bytes and verify SHA-256 matches planned digest
+            //    before advancing journal -> `body_committed`.
+            let actual_sha =
+                verify_disk_readback("save", op_id, id, &updated_path, &planned_sha256)?;
 
             journal.state = JournalState::BodyCommitted;
             journal.payload_sha256 = actual_sha.clone();
@@ -2598,10 +2850,12 @@ fn handle_save_with_rename(
     finalize_committed(&mut store, lib_path, &mut journal, &final_path, &actual_sha256)
         .map_err(|e| e.with_op_id(op_id))?;
 
+    let final_rel = rel_of(lib_path, &final_path);
     Ok(OkResponse {
         ok: true,
         id: id.to_string(),
         path: final_path.to_string_lossy().into_owned(),
+        rel: (!final_rel.is_empty()).then_some(final_rel),
         sha256: actual_sha256,
         op_id: Some(op_id.to_string()),
         replayed: None,
@@ -2613,6 +2867,7 @@ fn handle_save_with_rename(
         trashed: None,
         asset: Default::default(),
         duplicate: Default::default(),
+        import: Default::default(),
     })
 }
 
@@ -2641,6 +2896,12 @@ fn handle_save(req: &Request, lib_locks: &Arc<LibraryLocks>) -> Result<OkRespons
         return Err(SidecarError::invalid("`library` must not be empty"));
     }
     let op_id = validate_op_id(req.op_id.as_deref()).map_err(SidecarError::invalid)?;
+    if tree::is_sqlite_name(id) {
+        return Err(SidecarError::unsupported_table_op(format!(
+            "refusing to save SQLite table or companion file {id:?}"
+        ))
+        .with_op_id(&op_id));
+    }
     let body = req
         .body
         .as_deref()
@@ -2778,7 +3039,7 @@ fn handle_save(req: &Request, lib_locks: &Arc<LibraryLocks>) -> Result<OkRespons
                 doc_id: id.to_string(),
                 kind: kind.as_str().to_string(),
                 expected_sha256: Some(expected_lower.clone()),
-                payload_sha256: planned_sha256,
+                payload_sha256: planned_sha256.clone(),
                 planned_path: file_path.to_string_lossy().into_owned(),
                 state: JournalState::Preparing,
                 started_at: now.clone(),
@@ -2805,6 +3066,19 @@ fn handle_save(req: &Request, lib_locks: &Arc<LibraryLocks>) -> Result<OkRespons
 
             maybe_test_hold_stage("preparing");
 
+            // Gate 1: re-verify frozen baseline right before writing (protects delayed saves).
+            let prewrite_bytes = fs::read(&file_path).map_err(|e| {
+                SidecarError::from_io(e, &format!("recheck {}", file_path.display()))
+                    .with_op_id(&op_id)
+            })?;
+            let prewrite_sha = sha256_hex(&prewrite_bytes);
+            if prewrite_sha != expected_lower {
+                return Err(SidecarError::conflict_modified(format!(
+                    "document {id:?} was modified before write: expected {expected_lower}, actual {prewrite_sha}; journal preserved"
+                ))
+                .with_op_id(&op_id));
+            }
+
             // 4. Atomic per-document write (hidden temp file -> fsync -> rename -> fsync dir).
             let snapshot_ms = req.now_ms.unwrap_or_else(fdl_core::time::now_ms);
             let quiet_id_for_history = journal.quiet_id.clone().unwrap_or_default();
@@ -2825,12 +3099,10 @@ fn handle_save(req: &Request, lib_locks: &Arc<LibraryLocks>) -> Result<OkRespons
 
             maybe_test_hold_stage("after_write");
 
-            // 5. Read back actual bytes written and advance journal -> `body_committed`.
-            let persisted_bytes = fs::read(&file_path).map_err(|e| {
-                SidecarError::from_io(e, &format!("read back {}", file_path.display()))
-                    .with_op_id(&op_id)
-            })?;
-            let actual_sha = sha256_hex(&persisted_bytes);
+            // 5. Gate 2: independently read back disk bytes and verify SHA-256 matches planned digest
+            //    before advancing journal -> `body_committed`.
+            let actual_sha =
+                verify_disk_readback("save", &op_id, id, &file_path, &planned_sha256)?;
 
             journal.state = JournalState::BodyCommitted;
             journal.payload_sha256 = actual_sha.clone();
@@ -2846,10 +3118,12 @@ fn handle_save(req: &Request, lib_locks: &Arc<LibraryLocks>) -> Result<OkRespons
             finalize_committed_no_store(&lib_path, &mut journal, &file_path, &actual_sha)
                 .map_err(|e| e.with_op_id(&op_id))?;
 
+            let file_rel = rel_of(&lib_path, &file_path);
             return Ok(OkResponse {
                 ok: true,
                 id: id.to_string(),
                 path: file_path.to_string_lossy().into_owned(),
+                rel: (!file_rel.is_empty()).then_some(file_rel),
                 sha256: actual_sha,
                 op_id: Some(op_id),
                 replayed: None,
@@ -2861,6 +3135,7 @@ fn handle_save(req: &Request, lib_locks: &Arc<LibraryLocks>) -> Result<OkRespons
                 trashed: None,
                 asset: Default::default(),
                 duplicate: Default::default(),
+                import: Default::default(),
             });
         }
     }
@@ -2888,6 +3163,11 @@ fn handle_read(req: &Request) -> Result<OkResponse, SidecarError> {
     }
     if req.library.trim().is_empty() {
         return Err(SidecarError::invalid("`library` must not be empty"));
+    }
+    if tree::is_sqlite_name(id) {
+        return Err(SidecarError::unsupported_table_op(format!(
+            "refusing to read SQLite table or companion file {id:?}"
+        )));
     }
 
     // Never create the library directory on a read of a missing library.
@@ -2946,10 +3226,12 @@ fn handle_read(req: &Request) -> Result<OkResponse, SidecarError> {
         }
     };
 
+    let file_rel = rel_of(&lib_path, &file_path);
     Ok(OkResponse {
         ok: true,
         id: id.to_string(),
         path: file_path.to_string_lossy().into_owned(),
+        rel: (!file_rel.is_empty()).then_some(file_rel),
         sha256,
         op_id: None,
         replayed: None,
@@ -2961,6 +3243,7 @@ fn handle_read(req: &Request) -> Result<OkResponse, SidecarError> {
         trashed: None,
         asset: Default::default(),
         duplicate: Default::default(),
+        import: Default::default(),
     })
 }
 
@@ -3160,8 +3443,63 @@ fn dispatch_with_locks(line: &str, locks: &LockManager) -> String {
                 asset::handle_import_asset(&req)
             }
         }
+        "import_paths" => {
+            if lib_trimmed.is_empty() {
+                import::handle_import_paths(&req)
+            } else {
+                let lib_locks = locks.library(Path::new(lib_trimmed));
+                let _tree_write = lib_locks
+                    .tree_rw
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                import::handle_import_paths(&req)
+            }
+        }
+        "init_library" => {
+            if lib_trimmed.is_empty() {
+                Err(SidecarError::invalid("`library` must not be empty"))
+            } else {
+                let lib_path = PathBuf::from(lib_trimmed);
+                if !lib_path.is_dir() {
+                    Err(SidecarError::invalid_path(format!(
+                        "library directory does not exist: {}",
+                        lib_path.display()
+                    )))
+                } else {
+                    let lib_locks = locks.library(&lib_path);
+                    let _tree_write = lib_locks
+                        .tree_rw
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    match Store::open_for_tools(lib_path.clone()) {
+                        Ok(mut store) => {
+                            let _ = store.list();
+                            Ok(OkResponse {
+                                ok: true,
+                                id: String::new(),
+                                path: lib_path.to_string_lossy().into_owned(),
+                                rel: None,
+                                sha256: String::new(),
+                                op_id: None,
+                                replayed: None,
+                                recovered: None,
+                                title: None,
+                                kind: None,
+                                body: None,
+                                rewritten_docs: None,
+                                trashed: None,
+                                asset: AssetResultFields::default(),
+                                duplicate: DuplicateResultFields::default(),
+                                import: Default::default(),
+                            })
+                        }
+                        Err(e) => Err(SidecarError::from_store_error(e, "open library")),
+                    }
+                }
+            }
+        }
         other => Err(SidecarError::invalid(format!(
-            "unknown op {other:?}; expected \"create\", \"create_folder\", \"save\", \"read\", \"rename\", \"move\", \"delete\", \"duplicate\", \"import_asset\", or \"recover\""
+            "unknown op {other:?}; expected \"create\", \"create_folder\", \"save\", \"read\", \"rename\", \"move\", \"delete\", \"duplicate\", \"import_asset\", \"import_paths\", \"init_library\", or \"recover\""
         ))),
     };
 
@@ -5426,6 +5764,455 @@ mod tests {
         assert_eq!(versions.len(), 2);
         assert_eq!(store.version_text(&qid, &versions[0].name).unwrap(), v2_disk);
         assert_eq!(store.version_text(&qid, &versions[1].name).unwrap(), v1_disk);
+
+        let _ = fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn init_library_initializes_plain_folder_so_existing_md_can_be_saved() {
+        let lib = temp_lib("init-plain");
+        let md_path = lib.join("B.md");
+        fs::write(&md_path, "# B\n\nInitial plain folder body.\n").unwrap();
+        assert!(!library_initialized(&lib));
+
+        let init_res: serde_json::Value = serde_json::from_str(&dispatch_with_locks(
+            &serde_json::json!({
+                "op": "init_library",
+                "library": lib
+            })
+            .to_string(),
+            global_locks(),
+        ))
+        .unwrap();
+        assert_eq!(init_res["ok"], true);
+        assert!(library_initialized(&lib));
+
+        let sha_before = sha256_hex(&fs::read(&md_path).unwrap());
+        let mut store = Store::open_for_tools(lib.clone()).unwrap();
+        let doc_id = store
+            .list()
+            .into_iter()
+            .find(|e| e.title == "B")
+            .expect("B.md should be listed")
+            .id;
+        let save_res: serde_json::Value = serde_json::from_str(&dispatch_with_locks(
+            &serde_json::json!({
+                "op": "save",
+                "op_id": "op-init-plain-save",
+                "library": lib,
+                "id": doc_id,
+                "body": "# B\n\nEdited plain folder body.\n",
+                "expected_sha256": sha_before
+            })
+            .to_string(),
+            global_locks(),
+        ))
+        .unwrap();
+        assert_eq!(save_res["ok"], true, "save after init_library failed: {save_res}");
+        assert!(fs::read_to_string(&md_path)
+            .unwrap()
+            .contains("Edited plain folder body."));
+
+        let _ = fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn import_paths_supports_markdown_docxml_folder_and_rejects_csv_and_empty() {
+        let lib = temp_lib("import-paths-lib");
+        let src = temp_lib("import-paths-src");
+        let _ = dispatch_with_locks(
+            &serde_json::json!({ "op": "init_library", "library": lib }).to_string(),
+            global_locks(),
+        );
+
+        let md_file = src.join("ExternalNote.md");
+        fs::write(&md_file, "Imported markdown paragraph.\n").unwrap();
+        let xml_file = src.join("ExternalDoc.xml");
+        fs::write(&xml_file, "<title>ExternalDoc</title>\n<p>Imported XML body.</p>\n").unwrap();
+        let sub_dir = src.join("ImportPack");
+        fs::create_dir_all(sub_dir.join("Nested")).unwrap();
+        fs::write(sub_dir.join("Alpha.md"), "Alpha body.\n").unwrap();
+        fs::write(sub_dir.join("Nested").join("Beta.md"), "Beta body.\n").unwrap();
+        let empty_dir = src.join("EmptyPack");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let csv_file = src.join("Data.csv");
+        fs::write(&csv_file, "a,b\n1,2\n").unwrap();
+
+        let md_res: serde_json::Value = serde_json::from_str(&dispatch_with_locks(
+            &serde_json::json!({
+                "op": "import_paths",
+                "library": lib,
+                "import_kind": "markdown",
+                "paths": [md_file]
+            })
+            .to_string(),
+            global_locks(),
+        ))
+        .unwrap();
+        assert_eq!(md_res["ok"], true, "markdown import failed: {md_res}");
+        assert_eq!(md_res["imported_count"], 1);
+        assert!(lib.join("ExternalNote.md").is_file());
+
+        let xml_res: serde_json::Value = serde_json::from_str(&dispatch_with_locks(
+            &serde_json::json!({
+                "op": "import_paths",
+                "library": lib,
+                "import_kind": "docxml",
+                "paths": [xml_file]
+            })
+            .to_string(),
+            global_locks(),
+        ))
+        .unwrap();
+        assert_eq!(xml_res["ok"], true, "docxml import failed: {xml_res}");
+        assert_eq!(xml_res["imported_count"], 1);
+        assert!(lib.join("ExternalDoc.xml").is_file());
+
+        let folder_res: serde_json::Value = serde_json::from_str(&dispatch_with_locks(
+            &serde_json::json!({
+                "op": "import_paths",
+                "library": lib,
+                "import_kind": "folder",
+                "paths": [sub_dir]
+            })
+            .to_string(),
+            global_locks(),
+        ))
+        .unwrap();
+        assert_eq!(folder_res["ok"], true, "folder import failed: {folder_res}");
+        assert_eq!(folder_res["imported_count"], 2);
+        assert!(lib.join("ImportPack").join("Alpha.md").is_file());
+        assert!(lib.join("ImportPack").join("Nested").join("Beta.md").is_file());
+
+        let empty_res: serde_json::Value = serde_json::from_str(&dispatch_with_locks(
+            &serde_json::json!({
+                "op": "import_paths",
+                "library": lib,
+                "import_kind": "folder",
+                "paths": [empty_dir]
+            })
+            .to_string(),
+            global_locks(),
+        ))
+        .unwrap();
+        assert_eq!(empty_res["ok"], false);
+        assert_eq!(empty_res["code"], "INVALID_FORMAT");
+
+        let csv_res: serde_json::Value = serde_json::from_str(&dispatch_with_locks(
+            &serde_json::json!({
+                "op": "import_paths",
+                "library": lib,
+                "import_kind": "csv",
+                "paths": [csv_file]
+            })
+            .to_string(),
+            global_locks(),
+        ))
+        .unwrap();
+        assert_eq!(csv_res["ok"], false);
+        assert_eq!(csv_res["code"], "UNSUPPORTED_TABLE_OP");
+
+        let _ = fs::remove_dir_all(&lib);
+        let _ = fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn create_returns_rel_and_rejects_readonly_library_without_stale_journal() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let lib = temp_lib("readonly-create");
+            let _ = dispatch_with_locks(
+                &serde_json::json!({ "op": "init_library", "library": lib }).to_string(),
+                global_locks(),
+            );
+
+            let ok_res: serde_json::Value = serde_json::from_str(&dispatch_with_locks(
+                &serde_json::json!({
+                    "op": "save",
+                    "op_id": "op-rel-check",
+                    "library": lib,
+                    "id": "doc-rel-1",
+                    "kind": "md",
+                    "title": "RelCheck",
+                    "body": "hello\n"
+                })
+                .to_string(),
+                global_locks(),
+            ))
+            .unwrap();
+            assert_eq!(ok_res["ok"], true);
+            assert_eq!(ok_res["rel"], "RelCheck.md");
+
+            fs::set_permissions(&lib, fs::Permissions::from_mode(0o500)).unwrap();
+            let fail_res: serde_json::Value = serde_json::from_str(&dispatch_with_locks(
+                &serde_json::json!({
+                    "op": "save",
+                    "op_id": "op-ro-fail",
+                    "library": lib,
+                    "id": "doc-ro-1",
+                    "kind": "md",
+                    "title": "Blocked",
+                    "body": "blocked\n"
+                })
+                .to_string(),
+                global_locks(),
+            ))
+            .unwrap();
+            fs::set_permissions(&lib, fs::Permissions::from_mode(0o755)).unwrap();
+
+            assert_eq!(fail_res["ok"], false);
+            assert_eq!(fail_res["code"], "IO_ERROR");
+            assert!(!lib.join("Blocked.md").exists());
+            assert!(list_journal_files(&lib).unwrap().is_empty());
+
+            let _ = fs::remove_dir_all(&lib);
+        }
+    }
+
+    #[test]
+    fn gate1_preparing_replay_uses_frozen_baseline_and_blocks_rebaseline() {
+        let lib = temp_lib("gate1-frozen-baseline");
+        let mut recovered = HashSet::new();
+
+        let created: serde_json::Value = serde_json::from_str(&dispatch(
+            &serde_json::json!({
+                "op": "create",
+                "op_id": "g1-create",
+                "library": lib,
+                "id": "doc-g1",
+                "kind": "md",
+                "title": "Gate1Doc",
+                "body": "# Gate1Doc\n\nVersion V1.\n"
+            })
+            .to_string(),
+            &mut recovered,
+        ))
+        .unwrap();
+        assert_eq!(created["ok"], true);
+        let sha_v1 = created["sha256"].as_str().unwrap().to_string();
+        let doc_path = PathBuf::from(created["path"].as_str().unwrap());
+
+        let draft_body = "# Gate1Doc\n\nStale Draft.\n";
+        let draft_sha = compute_planned_sha256(
+            &lib,
+            &doc_path,
+            ReqKind::Md,
+            "Gate1Doc",
+            draft_body,
+            Some("# Gate1Doc\n\nVersion V1.\n"),
+        );
+        let journal = OpJournal {
+            op_id: "g1-save-op".to_string(),
+            doc_id: "doc-g1".to_string(),
+            kind: "md".to_string(),
+            expected_sha256: Some(sha_v1.clone()),
+            payload_sha256: draft_sha,
+            planned_path: doc_path.to_string_lossy().into_owned(),
+            state: JournalState::Preparing,
+            started_at: now_iso8601_utc(),
+            updated_at: now_iso8601_utc(),
+            op: Some("save".to_string()),
+            title: Some("Gate1Doc".to_string()),
+            body: Some(draft_body.to_string()),
+            raw_body_sha256: Some(sha256_hex(draft_body.as_bytes())),
+            source_path: Some(doc_path.to_string_lossy().into_owned()),
+            source_rel: Some("Gate1Doc.md".to_string()),
+            planned_rel: Some("Gate1Doc.md".to_string()),
+            target_parent: None,
+            actual_path: None,
+            quiet_id: None,
+            file_moves: None,
+            dir_moves: None,
+            rewritten_docs: None,
+            asset: Default::default(),
+            duplicate: Default::default(),
+        };
+        save_journal_atomic(&lib, &journal).unwrap();
+
+        // External tool updates disk to V2.
+        let v2_content = "# Gate1Doc\n\nExternal V2.\n";
+        fs::write(&doc_path, v2_content).unwrap();
+        let sha_v2 = sha256_hex(v2_content.as_bytes());
+
+        // Simulate sidecar restart: explicit recover + replay (both original V1 and attempted re-baseline V2).
+        let rec: serde_json::Value = serde_json::from_str(&dispatch(
+            &serde_json::json!({ "op": "recover", "library": lib }).to_string(),
+            &mut recovered,
+        ))
+        .unwrap();
+        assert_eq!(rec["ok"], false);
+        assert_eq!(rec["conflicts"], 1);
+        assert_eq!(rec["code"], "CONFLICT_MODIFIED");
+
+        let replay_v1: serde_json::Value = serde_json::from_str(&dispatch(
+            &serde_json::json!({
+                "op": "save",
+                "op_id": "g1-save-op",
+                "library": lib,
+                "id": "doc-g1",
+                "title": "Gate1Doc",
+                "body": draft_body,
+                "expected_sha256": sha_v1
+            })
+            .to_string(),
+            &mut recovered,
+        ))
+        .unwrap();
+        assert_eq!(replay_v1["ok"], false);
+        assert_eq!(replay_v1["code"], "CONFLICT_MODIFIED");
+
+        // Even if a buggy caller tries to re-baseline the same op_id with V2, reject!
+        let replay_v2: serde_json::Value = serde_json::from_str(&dispatch(
+            &serde_json::json!({
+                "op": "save",
+                "op_id": "g1-save-op",
+                "library": lib,
+                "id": "doc-g1",
+                "title": "Gate1Doc",
+                "body": draft_body,
+                "expected_sha256": sha_v2
+            })
+            .to_string(),
+            &mut recovered,
+        ))
+        .unwrap();
+        assert_eq!(replay_v2["ok"], false);
+        assert_eq!(replay_v2["code"], "CONFLICT_MODIFIED");
+
+        // Disk stays V2 and preparing journal with draft is preserved.
+        assert_eq!(fs::read_to_string(&doc_path).unwrap(), v2_content);
+        let kept = load_journal(&journal_path(&lib, "g1-save-op")).unwrap().unwrap();
+        assert_eq!(kept.expected_sha256.as_deref(), Some(sha_v1.as_str()));
+        assert_eq!(kept.body.as_deref(), Some(draft_body));
+
+        let _ = fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn gate2_verify_disk_readback_rejects_mismatch() {
+        let lib = temp_lib("gate2-readback");
+        fs::create_dir_all(&lib).unwrap();
+        let file = lib.join("Readback.md");
+        fs::write(&file, "actual tampered content\n").unwrap();
+        let expected_sha = sha256_hex(b"expected content\n");
+
+        let err = verify_disk_readback("save", "op-g2", "doc-g2", &file, &expected_sha)
+            .expect_err("readback mismatch must fail");
+        assert_eq!(err.code, "WRITE_VERIFY_FAILED");
+
+        let ok_sha = sha256_hex(b"actual tampered content\n");
+        let verified = verify_disk_readback("save", "op-g2", "doc-g2", &file, &ok_sha).unwrap();
+        assert_eq!(verified, ok_sha);
+
+        let _ = fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn gate3_sqlite_and_wal_shm_companions_are_protected_and_untouched() {
+        let lib = temp_lib("gate3-sqlite-wal-shm");
+        let mut recovered = HashSet::new();
+
+        // Create a real SQLite table + unrelated note + folder containing table.
+        let note_res: serde_json::Value = serde_json::from_str(&dispatch(
+            &serde_json::json!({
+                "op": "create",
+                "op_id": "g3-note",
+                "library": lib,
+                "id": "note-1",
+                "kind": "md",
+                "title": "RegularNote",
+                "body": "# RegularNote\n\nSafe to rename.\n"
+            })
+            .to_string(),
+            &mut recovered,
+        ))
+        .unwrap();
+        assert_eq!(note_res["ok"], true);
+        let note_sha = note_res["sha256"].as_str().unwrap().to_string();
+
+        let table_dir = lib.join("DataFolder");
+        fs::create_dir_all(&table_dir).unwrap();
+        let table_path = table_dir.join("Items.sqlite");
+        make_table_referencing_note(&table_path, "Other.md");
+        // Put companion WAL / SHM files beside it.
+        let wal_path = table_dir.join("Items.sqlite-wal");
+        let shm_path = table_dir.join("Items.sqlite-shm");
+        fs::write(&wal_path, b"simulated-wal-bytes-do-not-touch").unwrap();
+        fs::write(&shm_path, b"simulated-shm-bytes-do-not-touch").unwrap();
+
+        let sha_db_before = sha256_hex(&fs::read(&table_path).unwrap());
+        let sha_wal_before = sha256_hex(&fs::read(&wal_path).unwrap());
+        let sha_shm_before = sha256_hex(&fs::read(&shm_path).unwrap());
+
+        // Rename / move / delete on .sqlite, -wal, -shm, and containing folder must all return UNSUPPORTED_TABLE_OP.
+        for target in [
+            "DataFolder/Items.sqlite",
+            "DataFolder/Items.sqlite-wal",
+            "DataFolder/Items.sqlite-shm",
+            "DataFolder",
+        ] {
+            for op_req in [
+                serde_json::json!({ "op": "rename", "library": lib, "id": target, "title": "Renamed", "expected_sha256": sha_db_before }),
+                serde_json::json!({ "op": "move", "library": lib, "id": target, "parent": "", "expected_sha256": sha_db_before }),
+                serde_json::json!({ "op": "delete", "library": lib, "id": target }),
+                serde_json::json!({ "op": "duplicate", "library": lib, "id": target }),
+            ] {
+                let res: serde_json::Value =
+                    serde_json::from_str(&dispatch(&op_req.to_string(), &mut recovered)).unwrap();
+                assert_eq!(res["ok"], false, "expected failure for {op_req}");
+                assert_eq!(res["code"], "UNSUPPORTED_TABLE_OP", "wrong code for {op_req}: {res}");
+            }
+        }
+
+        // Direct save/read on .sqlite / -wal / -shm must also return UNSUPPORTED_TABLE_OP.
+        for target in [
+            "DataFolder/Items.sqlite",
+            "DataFolder/Items.sqlite-wal",
+            "DataFolder/Items.sqlite-shm",
+        ] {
+            let save_res: serde_json::Value = serde_json::from_str(&dispatch(
+                &serde_json::json!({
+                    "op": "save",
+                    "library": lib,
+                    "id": target,
+                    "body": "corrupt",
+                    "expected_sha256": sha_db_before
+                })
+                .to_string(),
+                &mut recovered,
+            ))
+            .unwrap();
+            assert_eq!(save_res["code"], "UNSUPPORTED_TABLE_OP");
+        }
+
+        // Defense-in-depth: write_bytes_atomic & remove_file_durable must reject SQLite + companions.
+        assert!(write_bytes_atomic(&table_path, b"bad").is_err());
+        assert!(write_bytes_atomic(&wal_path, b"bad").is_err());
+        assert!(write_bytes_atomic(&shm_path, b"bad").is_err());
+        assert!(remove_file_durable(&table_path).is_err());
+        assert!(remove_file_durable(&wal_path).is_err());
+        assert!(remove_file_durable(&shm_path).is_err());
+
+        // Renaming an unrelated note triggers find_table_references -> must NOT touch .sqlite/-wal/-shm!
+        let ren_note: serde_json::Value = serde_json::from_str(&dispatch(
+            &serde_json::json!({
+                "op": "rename",
+                "op_id": "g3-ren-note",
+                "library": lib,
+                "id": "note-1",
+                "title": "RegularNoteRenamed",
+                "expected_sha256": note_sha
+            })
+            .to_string(),
+            &mut recovered,
+        ))
+        .unwrap();
+        assert_eq!(ren_note["ok"], true, "unrelated note rename failed: {ren_note}");
+
+        assert_eq!(sha256_hex(&fs::read(&table_path).unwrap()), sha_db_before);
+        assert_eq!(sha256_hex(&fs::read(&wal_path).unwrap()), sha_wal_before);
+        assert_eq!(sha256_hex(&fs::read(&shm_path).unwrap()), sha_shm_before);
 
         let _ = fs::remove_dir_all(&lib);
     }

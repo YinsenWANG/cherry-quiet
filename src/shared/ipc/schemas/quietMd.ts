@@ -107,6 +107,7 @@ const duplicateCompletedItemSchema = z.object({
 const duplicateEntryOutput = z.object({
   id: z.string(),
   path: z.string(),
+  rel: z.string().optional(),
   sha256: z.string(),
   opId: z.string().optional(),
   replayed: z.boolean().optional(),
@@ -209,6 +210,18 @@ const pickFoldersOutput = z.object({
 
 const pickImportKindSchema = z.enum(['markdown', 'folder', 'docxml', 'siyuan'])
 
+const pickAssetKindSchema = z.enum(['image', 'file'])
+
+const pickAssetPathsInput = z.object({
+  kind: pickAssetKindSchema,
+  defaultPath: z.string().optional()
+})
+
+const pickAssetPathsOutput = z.object({
+  canceled: z.boolean(),
+  paths: z.array(z.string())
+})
+
 const pickImportPathsInput = z.object({
   kind: pickImportKindSchema,
   defaultPath: z.string().optional()
@@ -274,6 +287,29 @@ export const quietMdRequestSchemas = {
   'quiet_md.recover': defineRoute({ input: recoverInput, output: recoverOutput }),
   'quiet_md.pick_folders': defineRoute({ input: pickFoldersInput.optional(), output: pickFoldersOutput }),
   'quiet_md.pick_import_paths': defineRoute({ input: pickImportPathsInput, output: pickImportPathsOutput }),
+  'quiet_md.pick_asset_paths': defineRoute({ input: pickAssetPathsInput, output: pickAssetPathsOutput }),
   'quiet_md.set_library': defineRoute({ input: setLibraryInput, output: setLibraryOutput }),
   'quiet_md.status': defineRoute({ input: z.object({}).optional(), output: statusOutput })
+}
+
+export interface QuietMdSidecarRecoveredPayload {
+  pid: number | null
+  libraryPath: string
+  reason: 'unexpected_exit' | 'on_demand' | 'retry_after_exit'
+  scanned: number
+  recovered: number
+  conflicts: number
+  items: Array<{
+    op_id: string
+    doc_id: string
+    action: string
+    path?: string
+    sha256?: string
+    code?: string
+    message?: string
+  }>
+}
+
+export type QuietMdEventSchemas = {
+  'quiet_md.sidecar_recovered': QuietMdSidecarRecoveredPayload
 }

@@ -127,6 +127,7 @@ export interface QuietSidecarDuplicateInput {
 export interface QuietSidecarDuplicateResult {
   id: string
   path: string
+  rel?: string
   sha256: string
   opId?: string
   replayed?: boolean
@@ -244,11 +245,18 @@ export interface QuietSidecarStatus {
   lastError: string | null
 }
 
+export interface QuietSidecarExitDetail {
+  pid: number | null
+  code: number | null
+  signal: NodeJS.Signals | null
+}
+
 export interface QuietSidecarClientOptions {
   binaryPath: string
   requestTimeoutMs?: number
   gracefulShutdownMs?: number
   args?: string[]
+  onUnexpectedExit?: (detail: QuietSidecarExitDetail) => void
 }
 
 export class QuietSidecarError extends Error {
@@ -344,6 +352,7 @@ export class QuietSidecarClient {
   private readonly requestTimeoutMs: number
   private readonly gracefulShutdownMs: number
   private readonly args: string[]
+  private readonly onUnexpectedExit?: (detail: QuietSidecarExitDetail) => void
 
   private child: ChildProcessWithoutNullStreams | null = null
   private stdoutRl: readline.Interface | null = null
@@ -365,6 +374,7 @@ export class QuietSidecarClient {
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
     this.gracefulShutdownMs = options.gracefulShutdownMs ?? DEFAULT_GRACEFUL_SHUTDOWN_MS
     this.args = options.args ?? []
+    this.onUnexpectedExit = options.onUnexpectedExit
   }
 
   public isAlive(): boolean {
@@ -446,14 +456,18 @@ export class QuietSidecarClient {
     child.on('exit', (code, signal) => {
       const expected = this.stopping
       const detail = `code=${code ?? 'null'} signal=${signal ?? 'null'}`
+      const exitedPid = child.pid ?? null
       if (expected) {
-        logger.info('Quiet sidecar exited cleanly', { pid: child.pid, code, signal })
+        logger.info('Quiet sidecar exited cleanly', { pid: exitedPid, code, signal })
       } else {
         this.lastError = `Quiet sidecar exited unexpectedly (${detail})`
-        logger.error('Quiet sidecar exited unexpectedly', { pid: child.pid, code, signal })
+        logger.error('Quiet sidecar exited unexpectedly', { pid: exitedPid, code, signal })
       }
       this.failAllPending(new QuietSidecarError('SIDECAR_EXITED', `Quiet sidecar exited (${detail})`))
       this.detachChild(child)
+      if (!expected) {
+        this.onUnexpectedExit?.({ pid: exitedPid, code, signal })
+      }
     })
 
     logger.info('Quiet sidecar process spawned', {
@@ -614,6 +628,7 @@ export class QuietSidecarClient {
     return {
       id: response.id,
       path: response.path,
+      ...(response.rel !== undefined ? { rel: response.rel } : {}),
       sha256: response.sha256,
       ...(response.op_id !== undefined ? { opId: response.op_id } : {}),
       ...(response.replayed !== undefined ? { replayed: response.replayed } : {}),
@@ -669,6 +684,7 @@ export class QuietSidecarClient {
     return {
       id: response.id,
       path: response.path,
+      ...(response.rel !== undefined ? { rel: response.rel } : {}),
       sha256: response.sha256,
       ...(response.op_id !== undefined ? { opId: response.op_id } : {}),
       ...(response.replayed !== undefined ? { replayed: response.replayed } : {}),
@@ -896,6 +912,10 @@ export class QuietSidecarClient {
   private handleStderrLine(rawLine: string): void {
     const line = rawLine.trim()
     if (!line) return
+    if (line.startsWith('{') && line.includes('"event":"readback_verify"') && line.includes('"ok":true')) {
+      logger.info(`[sidecar stderr] ${line}`)
+      return
+    }
     logger.warn(`[sidecar stderr] ${line}`)
   }
 
@@ -989,10 +1009,15 @@ export class QuietSidecarClient {
   }
 }
 
+const AUTO_RESPAWN_WINDOW_MS = 30_000
+const AUTO_RESPAWN_MAX_IN_WINDOW = 5
+const AUTO_RESPAWN_BASE_DELAY_MS = 100
+const AUTO_RESPAWN_MAX_DELAY_MS = 2_000
+
 /**
  * Manages the `quiet-sidecar` native child process for Cherry Studio's main process.
  * Spawns during bootstrap, routes NDJSON requests with timeout and correlation tracking,
- * logs stderr, and terminates cleanly on shutdown.
+ * auto-respawns & recovers library journals on unexpected crash, logs stderr, and terminates cleanly on shutdown.
  */
 @Injectable('QuietSidecarService')
 @ServicePhase(Phase.BeforeReady)
@@ -1000,8 +1025,13 @@ export class QuietSidecarService extends BaseService {
   private client: QuietSidecarClient | null = null
   private activeLibraryPath: string | null = null
   private stateFilePath: string | null = null
+  private stopping = false
+  private respawnPromise: Promise<void> | null = null
+  private respawnTimer: ReturnType<typeof setTimeout> | null = null
+  private crashTimestamps: number[] = []
 
   protected async onInit(): Promise<void> {
+    this.stopping = false
     this.stateFilePath = application.getPath('feature.quiet_md.state_file')
     const persisted = readPersistedQuietLibraryDir(this.stateFilePath)
     const documentsDir = application.getPath('sys.documents')
@@ -1009,13 +1039,148 @@ export class QuietSidecarService extends BaseService {
     this.activeLibraryPath = ensureQuietLibraryDir(resolved)
 
     const binaryPath = application.getPath('feature.quiet_md.sidecar_file')
-    this.client = new QuietSidecarClient({ binaryPath })
+    this.client = new QuietSidecarClient({
+      binaryPath,
+      onUnexpectedExit: (detail) => this.handleUnexpectedExit(detail)
+    })
 
     try {
       await this.client.start()
       await this.ensureLibraryInitialized(this.activeLibraryPath)
+      const startupRecovery = await this.client.recoverLibrary(this.activeLibraryPath)
+      if (startupRecovery.scanned > 0) {
+        logger.info('Quiet sidecar startup library recovery completed', {
+          libraryPath: this.activeLibraryPath,
+          scanned: startupRecovery.scanned,
+          recovered: startupRecovery.recovered,
+          conflicts: startupRecovery.conflicts
+        })
+      }
     } catch (error) {
       logger.error('Failed to start quiet sidecar during init', error as Error)
+    }
+  }
+
+  private handleUnexpectedExit(detail: QuietSidecarExitDetail): void {
+    if (this.stopping || !this.client) return
+    const now = Date.now()
+    this.crashTimestamps = this.crashTimestamps.filter((ts) => now - ts <= AUTO_RESPAWN_WINDOW_MS)
+    this.crashTimestamps.push(now)
+
+    if (this.crashTimestamps.length > AUTO_RESPAWN_MAX_IN_WINDOW) {
+      logger.error('Quiet sidecar crashed too many times in window; pausing automatic respawn until next request', {
+        ...detail,
+        crashesInWindow: this.crashTimestamps.length
+      })
+      return
+    }
+
+    const delayMs = Math.min(
+      AUTO_RESPAWN_MAX_DELAY_MS,
+      AUTO_RESPAWN_BASE_DELAY_MS * 2 ** (this.crashTimestamps.length - 1)
+    )
+    logger.warn('Scheduling automatic quiet sidecar respawn after unexpected exit', {
+      ...detail,
+      delayMs,
+      attempt: this.crashTimestamps.length
+    })
+    if (this.respawnTimer) {
+      clearTimeout(this.respawnTimer)
+    }
+    this.respawnTimer = setTimeout(() => {
+      this.respawnTimer = null
+      void this.ensureRespawned('unexpected_exit').catch((error) => {
+        logger.error('Automatic quiet sidecar respawn failed', error as Error)
+      })
+    }, delayMs)
+    this.respawnTimer.unref?.()
+  }
+
+  public async ensureRespawned(reason: 'unexpected_exit' | 'on_demand' | 'retry_after_exit'): Promise<void> {
+    if (this.stopping) {
+      throw new QuietSidecarError('SIDECAR_STOPPING', 'Quiet sidecar is shutting down')
+    }
+    if (!this.client) {
+      throw new QuietSidecarError('SIDECAR_NOT_RUNNING', 'QuietSidecarService has not been initialized')
+    }
+    if (this.client.isAlive()) return
+    if (this.respawnPromise) return this.respawnPromise
+
+    if (this.respawnTimer) {
+      clearTimeout(this.respawnTimer)
+      this.respawnTimer = null
+    }
+
+    const client = this.client
+    this.respawnPromise = (async () => {
+      if (this.stopping) {
+        throw new QuietSidecarError('SIDECAR_STOPPING', 'Quiet sidecar is shutting down')
+      }
+      await client.start()
+      const libraryPath = this.getLibraryPath()
+      await this.ensureLibraryInitialized(libraryPath)
+      const recovery = await client.recoverLibrary(libraryPath)
+      const pid = client.getStatus().pid
+      logger.info('Quiet sidecar respawned and recovered library', {
+        reason,
+        pid,
+        libraryPath,
+        scanned: recovery.scanned,
+        recovered: recovery.recovered,
+        conflicts: recovery.conflicts
+      })
+      try {
+        application.get('IpcApiService').broadcast('quiet_md.sidecar_recovered', {
+          pid,
+          libraryPath,
+          reason,
+          scanned: recovery.scanned,
+          recovered: recovery.recovered,
+          conflicts: recovery.conflicts,
+          items: recovery.items.map((item) => ({
+            op_id: item.op_id,
+            doc_id: item.doc_id,
+            action: item.action,
+            ...(item.path !== undefined ? { path: item.path } : {}),
+            ...(item.sha256 !== undefined ? { sha256: item.sha256 } : {}),
+            ...(item.code !== undefined ? { code: item.code } : {}),
+            ...(item.message !== undefined ? { message: item.message } : {})
+          }))
+        })
+      } catch (broadcastErr) {
+        logger.warn('Could not broadcast quiet_md.sidecar_recovered event', {
+          error: broadcastErr instanceof Error ? broadcastErr.message : String(broadcastErr)
+        })
+      }
+    })().finally(() => {
+      this.respawnPromise = null
+    })
+
+    return this.respawnPromise
+  }
+
+  private async withAutoRespawn<T>(fn: (client: QuietSidecarClient) => Promise<T>): Promise<T> {
+    if (this.stopping) {
+      throw new QuietSidecarError('SIDECAR_STOPPING', 'Quiet sidecar is shutting down')
+    }
+    if (!this.client) {
+      throw new QuietSidecarError('SIDECAR_NOT_RUNNING', 'QuietSidecarService has not been initialized')
+    }
+    if (!this.client.isAlive()) {
+      await this.ensureRespawned('on_demand')
+    }
+    try {
+      return await fn(this.client)
+    } catch (error) {
+      if (
+        !this.stopping &&
+        error instanceof QuietSidecarError &&
+        (error.code === 'SIDECAR_EXITED' || error.code === 'SIDECAR_NOT_RUNNING')
+      ) {
+        await this.ensureRespawned('retry_after_exit')
+        return await fn(this.client)
+      }
+      throw error
     }
   }
 
@@ -1040,10 +1205,20 @@ export class QuietSidecarService extends BaseService {
   }
 
   protected async onStop(): Promise<void> {
+    this.stopping = true
+    if (this.respawnTimer) {
+      clearTimeout(this.respawnTimer)
+      this.respawnTimer = null
+    }
     await this.client?.stop()
   }
 
   protected async onDestroy(): Promise<void> {
+    this.stopping = true
+    if (this.respawnTimer) {
+      clearTimeout(this.respawnTimer)
+      this.respawnTimer = null
+    }
     await this.client?.stop()
     this.client = null
   }
@@ -1110,72 +1285,42 @@ export class QuietSidecarService extends BaseService {
   }
 
   public async saveDoc(input: QuietSidecarSaveDocInput): Promise<QuietSidecarSaveDocResult> {
-    if (!this.client) {
-      throw new QuietSidecarError('SIDECAR_NOT_RUNNING', 'QuietSidecarService has not been initialized')
-    }
-    return this.client.saveDoc(input)
+    return this.withAutoRespawn((client) => client.saveDoc(input))
   }
 
   public async readDoc(input: QuietSidecarReadDocInput): Promise<QuietSidecarReadDocResult> {
-    if (!this.client) {
-      throw new QuietSidecarError('SIDECAR_NOT_RUNNING', 'QuietSidecarService has not been initialized')
-    }
-    return this.client.readDoc(input)
+    return this.withAutoRespawn((client) => client.readDoc(input))
   }
 
   public async createFolder(input: QuietSidecarCreateFolderInput): Promise<QuietSidecarCreateFolderResult> {
-    if (!this.client) {
-      throw new QuietSidecarError('SIDECAR_NOT_RUNNING', 'QuietSidecarService has not been initialized')
-    }
-    return this.client.createFolder(input)
+    return this.withAutoRespawn((client) => client.createFolder(input))
   }
 
   public async renameEntry(input: QuietSidecarRenameInput): Promise<QuietSidecarTreeMutationResult> {
-    if (!this.client) {
-      throw new QuietSidecarError('SIDECAR_NOT_RUNNING', 'QuietSidecarService has not been initialized')
-    }
-    return this.client.renameEntry(input)
+    return this.withAutoRespawn((client) => client.renameEntry(input))
   }
 
   public async moveEntry(input: QuietSidecarMoveInput): Promise<QuietSidecarTreeMutationResult> {
-    if (!this.client) {
-      throw new QuietSidecarError('SIDECAR_NOT_RUNNING', 'QuietSidecarService has not been initialized')
-    }
-    return this.client.moveEntry(input)
+    return this.withAutoRespawn((client) => client.moveEntry(input))
   }
 
   public async deleteEntry(input: QuietSidecarDeleteInput): Promise<QuietSidecarDeleteResult> {
-    if (!this.client) {
-      throw new QuietSidecarError('SIDECAR_NOT_RUNNING', 'QuietSidecarService has not been initialized')
-    }
-    return this.client.deleteEntry(input)
+    return this.withAutoRespawn((client) => client.deleteEntry(input))
   }
 
   public async duplicateEntry(input: QuietSidecarDuplicateInput): Promise<QuietSidecarDuplicateResult> {
-    if (!this.client) {
-      throw new QuietSidecarError('SIDECAR_NOT_RUNNING', 'QuietSidecarService has not been initialized')
-    }
-    return this.client.duplicateEntry(input)
+    return this.withAutoRespawn((client) => client.duplicateEntry(input))
   }
 
   public async importAsset(input: QuietSidecarImportAssetInput): Promise<QuietSidecarImportAssetResult> {
-    if (!this.client) {
-      throw new QuietSidecarError('SIDECAR_NOT_RUNNING', 'QuietSidecarService has not been initialized')
-    }
-    return this.client.importAsset(input)
+    return this.withAutoRespawn((client) => client.importAsset(input))
   }
 
   public async importPaths(input: QuietSidecarImportPathsInput): Promise<QuietSidecarImportPathsResult> {
-    if (!this.client) {
-      throw new QuietSidecarError('SIDECAR_NOT_RUNNING', 'QuietSidecarService has not been initialized')
-    }
-    return this.client.importPaths(input)
+    return this.withAutoRespawn((client) => client.importPaths(input))
   }
 
   public async recoverLibrary(library: string): Promise<QuietSidecarRecoverResult> {
-    if (!this.client) {
-      throw new QuietSidecarError('SIDECAR_NOT_RUNNING', 'QuietSidecarService has not been initialized')
-    }
-    return this.client.recoverLibrary(library)
+    return this.withAutoRespawn((client) => client.recoverLibrary(library))
   }
 }

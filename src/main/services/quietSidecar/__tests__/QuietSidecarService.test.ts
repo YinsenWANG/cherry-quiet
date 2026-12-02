@@ -763,4 +763,60 @@ process.on('SIGTERM', () => {
       path.join(docsDir, 'Cherry Quiet')
     )
   })
+
+  it('invokes onUnexpectedExit when SIGKILL hits sidecar and succeeds after restart + recoverLibrary', async () => {
+    const library = makeTempDir('quiet-sidecar-respawn-')
+    let unexpectedDetail: { pid: number | null; code: number | null; signal: NodeJS.Signals | null } | null = null
+    let resolveExit!: () => void
+    const exitSeen = new Promise<void>((resolve) => {
+      resolveExit = resolve
+    })
+
+    const client = new QuietSidecarClient({
+      binaryPath: REAL_SIDECAR_BIN,
+      onUnexpectedExit: (detail) => {
+        unexpectedDetail = detail
+        resolveExit()
+      }
+    })
+    clients.push(client)
+    await client.start()
+
+    const firstPid = client.getStatus().pid
+    expect(firstPid).not.toBeNull()
+
+    const created = await client.saveDoc({
+      library,
+      id: 'doc-respawn',
+      title: 'RespawnDoc',
+      body: '# RespawnDoc\n\nV1\n',
+      opId: 'op-respawn-1'
+    })
+
+    // Kill the child hard with SIGKILL
+    process.kill(firstPid as number, 'SIGKILL')
+    await exitSeen
+    expect(unexpectedDetail).toMatchObject({ pid: firstPid, signal: 'SIGKILL' })
+    expect(client.isAlive()).toBe(false)
+
+    // Restart, run recoverLibrary, and verify subsequent save succeeds on the new PID
+    await client.start()
+    const newPid = client.getStatus().pid
+    expect(newPid).not.toBeNull()
+    expect(newPid).not.toBe(firstPid)
+
+    const recovered = await client.recoverLibrary(library)
+    expect(recovered.ok).toBe(true)
+
+    const saved = await client.saveDoc({
+      library,
+      id: 'doc-respawn',
+      title: 'RespawnDoc',
+      body: '# RespawnDoc\n\nV2 after crash\n',
+      expectedSha256: created.sha256,
+      opId: 'op-respawn-2'
+    })
+    expect(saved.sha256).not.toBe(created.sha256)
+    expect(fs.readFileSync(saved.path, 'utf8')).toContain('V2 after crash')
+  })
 })

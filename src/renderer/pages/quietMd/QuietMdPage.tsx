@@ -1,7 +1,8 @@
-import { X } from 'lucide-react'
+import { AlertTriangle, X } from 'lucide-react'
 import { type FC, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { Button } from '@cherrystudio/ui'
 import { loggerService } from '@logger'
 import { ipcApi } from '@renderer/ipc'
 import { IpcError } from '@shared/ipc/errors/IpcError'
@@ -17,6 +18,18 @@ interface SaveUiState {
   code?: string
   detail?: string
   sha256?: string
+}
+
+interface ConflictState {
+  docId: string
+  body: string
+  title?: string
+  parent?: string
+  docKind?: 'md' | 'doc' | 'board'
+  detail?: string
+  copySavedRel?: string
+  busyAction?: 'save_copy' | 'reload' | null
+  actionError?: string | null
 }
 
 interface IframeSaveMessage {
@@ -62,6 +75,15 @@ interface IframeDeleteMessage {
   expectedSha?: string
 }
 
+interface IframeDuplicateMessage {
+  kind: 'duplicate'
+  reqId: string
+  id: string
+  title?: string
+  parent?: string | null
+  destId?: string
+}
+
 interface IframeImportAssetMessage {
   kind: 'import_asset'
   reqId: string
@@ -70,6 +92,20 @@ interface IframeImportAssetMessage {
   filename?: string
   alt?: string
   expectedSha?: string
+}
+
+interface IframePickAssetMessage {
+  kind: 'pick_asset'
+  reqId: string
+  id: string
+  assetKind: 'image' | 'file'
+  expectedSha?: string
+}
+
+interface IframeReadDocMessage {
+  kind: 'read_doc'
+  reqId: string
+  id: string
 }
 
 interface IframePickFoldersMessage {
@@ -103,7 +139,10 @@ type IframeMessage =
   | IframeRenameMessage
   | IframeMoveMessage
   | IframeDeleteMessage
+  | IframeDuplicateMessage
   | IframeImportAssetMessage
+  | IframePickAssetMessage
+  | IframeReadDocMessage
   | IframePickFoldersMessage
   | IframePickImportMessage
   | IframeReadyMessage
@@ -122,6 +161,13 @@ function buildIframeSrc(libraryPath: string, rev: number): string {
   return `${QUIET_IFRAME_ORIGIN}/?${params.toString()}`
 }
 
+function makeUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `copy-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`
+}
+
 const QuietMdPage: FC = () => {
   const { t } = useTranslation()
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
@@ -129,10 +175,13 @@ const QuietMdPage: FC = () => {
   const opSeqRef = useRef(0)
   const pickingFoldersRef = useRef(false)
   const importingRef = useRef(false)
+  const pickingAssetRef = useRef(false)
 
   const [libraryPath, setLibraryPath] = useState<string | null>(null)
+  const [sidecarPid, setSidecarPid] = useState<number | null>(null)
   const [iframeRev, setIframeRev] = useState(0)
   const [saveUi, setSaveUi] = useState<SaveUiState>({ state: 'idle' })
+  const [conflict, setConflict] = useState<ConflictState | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
 
   useEffect(() => {
@@ -149,6 +198,7 @@ const QuietMdPage: FC = () => {
           return
         }
         libraryPathRef.current = resolved
+        setSidecarPid(status.pid ?? null)
         setLoadError(null)
         setLibraryPath(resolved)
         if (!status.alive) {
@@ -165,6 +215,41 @@ const QuietMdPage: FC = () => {
       })
     return () => {
       active = false
+    }
+  }, [])
+
+  useEffect(() => {
+    const unsubscribe = ipcApi.on('quiet_md.sidecar_recovered', (payload) => {
+      logger.info('Received quiet_md.sidecar_recovered event in QuietMdPage', {
+        pid: payload.pid,
+        reason: payload.reason,
+        recovered: payload.recovered,
+        conflicts: payload.conflicts
+      })
+      setSidecarPid(payload.pid ?? null)
+      setLoadError(null)
+      setSaveUi((prev) =>
+        prev.state === 'failed' && (prev.code === 'SIDECAR_EXITED' || prev.code === 'SIDECAR_NOT_RUNNING')
+          ? { state: 'idle' }
+          : prev
+      )
+      // Sync baselines to WASM without reloading the iframe so unsaved drafts stay intact.
+      iframeRef.current?.contentWindow?.postMessage(
+        {
+          kind: 'sidecar_recovered',
+          pid: payload.pid,
+          libraryPath: payload.libraryPath,
+          reason: payload.reason,
+          scanned: payload.scanned,
+          recovered: payload.recovered,
+          conflicts: payload.conflicts,
+          items: payload.items
+        },
+        QUIET_IFRAME_ORIGIN
+      )
+    })
+    return () => {
+      unsubscribe?.()
     }
   }, [])
 
@@ -214,6 +299,7 @@ const QuietMdPage: FC = () => {
             const switched = await ipcApi.request('quiet_md.set_library', { libraryPath: nextDir })
             libraryPathRef.current = switched.libraryPath
             setLoadError(null)
+            setConflict(null)
             setSaveUi({ state: 'idle' })
             iframeRef.current?.contentWindow?.postMessage(
               {
@@ -322,6 +408,143 @@ const QuietMdPage: FC = () => {
             importingRef.current = false
           }
         })()
+        return
+      }
+
+      if (msg.kind === 'pick_asset') {
+        if (typeof msg.reqId !== 'string' || typeof msg.id !== 'string') return
+        if (msg.assetKind !== 'image' && msg.assetKind !== 'file') return
+        const reqId = msg.reqId
+        const docId = msg.id
+        const assetKind = msg.assetKind
+        let expectedSha256 =
+          typeof msg.expectedSha === 'string' && msg.expectedSha.trim().length > 0 ? msg.expectedSha.trim() : undefined
+        if (pickingAssetRef.current) {
+          iframeWindow.postMessage({ kind: 'pick_asset_result', reqId, canceled: true, ok: false }, QUIET_IFRAME_ORIGIN)
+          return
+        }
+        pickingAssetRef.current = true
+        void (async () => {
+          try {
+            const picked = await ipcApi.request('quiet_md.pick_asset_paths', {
+              kind: assetKind,
+              ...(libraryPathRef.current ? { defaultPath: libraryPathRef.current } : {})
+            })
+            if (picked.canceled || picked.paths.length === 0) {
+              iframeRef.current?.contentWindow?.postMessage(
+                { kind: 'pick_asset_result', reqId, canceled: true, ok: false },
+                QUIET_IFRAME_ORIGIN
+              )
+              return
+            }
+            const library = libraryPathRef.current
+            setSaveUi({ state: 'saving' })
+            const importedAssets: Array<{
+              assetPath: string
+              assetRel: string
+              docRelAsset?: string
+              assetSha256: string
+              reference: string
+              deduplicated: boolean
+            }> = []
+            let lastDocPath = ''
+            let lastDocSha256 = expectedSha256 ?? ''
+            for (const sourcePath of picked.paths) {
+              const opId = `cherry-asset-${Date.now()}-${++opSeqRef.current}`
+              const result = await ipcApi.request('quiet_md.import_asset', {
+                library,
+                id: docId,
+                sourcePath,
+                expectedSha256,
+                opId
+              })
+              importedAssets.push({
+                assetPath: result.assetPath,
+                assetRel: result.assetRel,
+                ...(result.docRelAsset ? { docRelAsset: result.docRelAsset } : {}),
+                assetSha256: result.assetSha256,
+                reference: result.reference,
+                deduplicated: result.deduplicated
+              })
+              lastDocPath = result.docPath
+              if (result.docSha256) {
+                lastDocSha256 = result.docSha256
+                expectedSha256 = result.docSha256
+              }
+            }
+            const updatedDoc = await ipcApi.request('quiet_md.read_doc', { library, id: docId })
+            setSaveUi({ state: 'saved', sha256: updatedDoc.sha256 || lastDocSha256 })
+            iframeRef.current?.contentWindow?.postMessage(
+              {
+                kind: 'pick_asset_result',
+                reqId,
+                canceled: false,
+                ok: true,
+                id: docId,
+                assets: importedAssets,
+                docPath: updatedDoc.path || lastDocPath,
+                docSha256: updatedDoc.sha256 || lastDocSha256,
+                docBody: updatedDoc.body,
+                docTitle: updatedDoc.title,
+                docKind: updatedDoc.kind
+              },
+              QUIET_IFRAME_ORIGIN
+            )
+          } catch (error: unknown) {
+            const code = error instanceof IpcError ? error.code : 'UNKNOWN_ERROR'
+            const message = error instanceof Error ? error.message : String(error)
+            logger.error('Failed to pick/import quiet.md asset via sidecar', { id: docId, assetKind, code, message })
+            setSaveUi({ state: 'failed', code, detail: message })
+            iframeRef.current?.contentWindow?.postMessage(
+              {
+                kind: 'pick_asset_result',
+                reqId,
+                canceled: false,
+                ok: false,
+                code,
+                error: message
+              },
+              QUIET_IFRAME_ORIGIN
+            )
+          } finally {
+            pickingAssetRef.current = false
+          }
+        })()
+        return
+      }
+
+      if (msg.kind === 'read_doc') {
+        if (typeof msg.reqId !== 'string' || typeof msg.id !== 'string') return
+        const reqId = msg.reqId
+        const docId = msg.id
+        const library = libraryPathRef.current
+        void ipcApi
+          .request('quiet_md.read_doc', { library, id: docId })
+          .then((doc) => {
+            iframeRef.current?.contentWindow?.postMessage(
+              {
+                kind: 'read_doc_result',
+                reqId,
+                ok: true,
+                id: doc.id,
+                path: doc.path,
+                sha256: doc.sha256,
+                title: doc.title,
+                kindName: doc.kind,
+                body: doc.body
+              },
+              QUIET_IFRAME_ORIGIN
+            )
+          })
+          .catch((error: unknown) => {
+            const code = error instanceof IpcError ? error.code : 'UNKNOWN_ERROR'
+            const message = error instanceof Error ? error.message : String(error)
+            logger.error('Failed to read quiet.md document via sidecar', { id: docId, code, message })
+            iframeRef.current?.contentWindow?.postMessage(
+              { kind: 'read_doc_result', reqId, ok: false, code, error: message },
+              QUIET_IFRAME_ORIGIN
+            )
+          })
         return
       }
 
@@ -441,6 +664,7 @@ const QuietMdPage: FC = () => {
                 ok: true,
                 id: result.id,
                 path: result.path,
+                ...(result.rel ? { rel: result.rel } : {}),
                 sha256: result.sha256,
                 rewrittenDocs: result.rewrittenDocs
               },
@@ -477,6 +701,53 @@ const QuietMdPage: FC = () => {
             )
           })
           .catch((error: unknown) => postTreeError(reqId, 'delete', msg.id, error))
+        return
+      }
+
+      if (msg.kind === 'duplicate') {
+        if (typeof msg.reqId !== 'string' || typeof msg.id !== 'string') return
+        const reqId = msg.reqId
+        const library = libraryPathRef.current
+        const opId = `cherry-dup-${Date.now()}-${++opSeqRef.current}`
+        const title = typeof msg.title === 'string' && msg.title.trim().length > 0 ? msg.title.trim() : undefined
+        const destId = typeof msg.destId === 'string' && msg.destId.trim().length > 0 ? msg.destId.trim() : undefined
+        const parent =
+          msg.parent === null
+            ? null
+            : typeof msg.parent === 'string' && msg.parent.trim().length > 0
+              ? msg.parent.trim()
+              : undefined
+        setSaveUi({ state: 'saving' })
+        void ipcApi
+          .request('quiet_md.duplicate', {
+            library,
+            id: msg.id,
+            ...(title ? { title } : {}),
+            ...(parent !== undefined ? { parent } : {}),
+            ...(destId ? { destId } : {}),
+            opId
+          })
+          .then((result) => {
+            setSaveUi({ state: 'saved', sha256: result.sha256 })
+            iframeRef.current?.contentWindow?.postMessage(
+              {
+                kind: 'tree_result',
+                reqId,
+                op: 'duplicate',
+                ok: true,
+                id: result.id,
+                path: result.path,
+                ...(result.rel ? { rel: result.rel } : {}),
+                sha256: result.sha256,
+                ...(result.title ? { title: result.title } : {}),
+                ...(result.kind ? { kindName: result.kind } : {}),
+                ...(result.copiedItems ? { copiedItems: result.copiedItems } : {}),
+                ...(result.rewrittenDocs ? { rewrittenDocs: result.rewrittenDocs } : {})
+              },
+              QUIET_IFRAME_ORIGIN
+            )
+          })
+          .catch((error: unknown) => postTreeError(reqId, 'duplicate', msg.id, error))
         return
       }
 
@@ -560,6 +831,7 @@ const QuietMdPage: FC = () => {
           opId
         })
         .then((result) => {
+          setConflict((prev) => (prev?.docId === docId ? null : prev))
           setSaveUi({ state: 'saved', sha256: result.sha256 })
           logger.info('Saved quiet.md document via sidecar', {
             id: docId,
@@ -587,6 +859,18 @@ const QuietMdPage: FC = () => {
             message
           })
           setSaveUi({ state: 'failed', code, detail: message })
+          if (code === 'CONFLICT_MODIFIED') {
+            setConflict({
+              docId,
+              body,
+              ...(title ? { title } : {}),
+              ...(parent ? { parent } : {}),
+              ...(docKind ? { docKind } : {}),
+              detail: message,
+              busyAction: null,
+              actionError: null
+            })
+          }
           iframeRef.current?.contentWindow?.postMessage(
             {
               kind: 'save_result',
@@ -606,11 +890,123 @@ const QuietMdPage: FC = () => {
     }
   }, [])
 
+  const handleConflictSaveCopy = async (): Promise<void> => {
+    if (!conflict || conflict.busyAction) return
+    const library = libraryPathRef.current
+    if (!library) return
+
+    setConflict((prev) => (prev ? { ...prev, busyAction: 'save_copy', actionError: null } : prev))
+    const baseTitle = conflict.title?.trim() || 'Untitled'
+    const copyId = makeUuid()
+    const attemptCreate = async (candidateTitle: string) =>
+      ipcApi.request('quiet_md.save_doc', {
+        library,
+        id: copyId,
+        title: candidateTitle,
+        ...(conflict.parent ? { parent: conflict.parent } : {}),
+        ...(conflict.docKind ? { kind: conflict.docKind } : {}),
+        body: conflict.body,
+        opId: `cherry-conflict-copy-${Date.now()}-${++opSeqRef.current}`
+      })
+
+    try {
+      let result: Awaited<ReturnType<typeof attemptCreate>>
+      try {
+        result = await attemptCreate(`${baseTitle} 冲突副本`)
+      } catch (err: unknown) {
+        if (err instanceof IpcError && err.code === 'CONFLICT_EXISTS') {
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+          result = await attemptCreate(`${baseTitle} 冲突副本 ${stamp}`)
+        } else {
+          throw err
+        }
+      }
+      const savedRel = result.rel ?? result.path
+      iframeRef.current?.contentWindow?.postMessage(
+        {
+          kind: 'adopt_copy',
+          id: copyId,
+          path: result.path,
+          ...(result.rel ? { rel: result.rel } : {}),
+          sha256: result.sha256,
+          body: conflict.body,
+          ...(conflict.parent ? { parent: conflict.parent } : {})
+        },
+        QUIET_IFRAME_ORIGIN
+      )
+      setConflict((prev) =>
+        prev
+          ? {
+              ...prev,
+              busyAction: null,
+              copySavedRel: savedRel,
+              actionError: null
+            }
+          : prev
+      )
+      logger.info('Saved conflict draft as copy via sidecar', {
+        docId: conflict.docId,
+        copyId,
+        path: result.path,
+        sha256: result.sha256
+      })
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error)
+      logger.error('Failed to save conflict draft as copy', { docId: conflict.docId, error: message })
+      setConflict((prev) => (prev ? { ...prev, busyAction: null, actionError: message } : prev))
+    }
+  }
+
+  const handleConflictReloadDisk = async (): Promise<void> => {
+    if (!conflict || conflict.busyAction) return
+    const library = libraryPathRef.current
+    if (!library) return
+
+    setConflict((prev) => (prev ? { ...prev, busyAction: 'reload', actionError: null } : prev))
+    try {
+      const diskDoc = await ipcApi.request('quiet_md.read_doc', {
+        library,
+        id: conflict.docId
+      })
+      iframeRef.current?.contentWindow?.postMessage(
+        {
+          kind: 'reload_doc',
+          id: conflict.docId,
+          path: diskDoc.path,
+          sha256: diskDoc.sha256,
+          title: diskDoc.title,
+          kindName: diskDoc.kind,
+          body: diskDoc.body
+        },
+        QUIET_IFRAME_ORIGIN
+      )
+      setConflict(null)
+      setSaveUi({ state: 'idle', sha256: diskDoc.sha256 })
+      logger.info('Reloaded disk version after conflict', {
+        docId: conflict.docId,
+        path: diskDoc.path,
+        sha256: diskDoc.sha256
+      })
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error)
+      logger.error('Failed to reload disk version after conflict', { docId: conflict.docId, error: message })
+      setConflict((prev) => (prev ? { ...prev, busyAction: null, actionError: message } : prev))
+    }
+  }
+
+  const handleConflictKeepDraft = (): void => {
+    setConflict(null)
+    setSaveUi({ state: 'idle' })
+  }
+
   const errorMessage = (): string | null => {
     if (loadError) {
       return t('quiet_md.load_failed', { detail: loadError })
     }
     if (saveUi.state === 'failed') {
+      if (conflict && saveUi.code === 'CONFLICT_MODIFIED') {
+        return null
+      }
       if (saveUi.code === 'CONFLICT_MODIFIED' || saveUi.code === 'CONFLICT_EXISTS') {
         return t('quiet_md.save_status.conflict', { detail: saveUi.detail ?? '' })
       }
@@ -634,7 +1030,64 @@ const QuietMdPage: FC = () => {
       data-save-code={saveUi.code ?? ''}
       data-save-sha={saveUi.sha256 ?? ''}
       data-save-status={saveUi.state}
+      data-sidecar-pid={sidecarPid ?? ''}
       data-ui="quiet-md.view">
+      {conflict && (
+        <div
+          className="z-30 flex flex-wrap items-center justify-between gap-3 border-b border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-foreground"
+          data-conflict-doc={conflict.docId}
+          data-ui="quiet-md.conflict-banner"
+          role="alert">
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <div className="min-w-0 flex-1">
+              <div className="font-medium text-foreground">{t('quiet_md.conflict.title')}</div>
+              <div className="text-muted-foreground">{t('quiet_md.conflict.description')}</div>
+              {conflict.copySavedRel && (
+                <div
+                  className="mt-1 font-medium text-emerald-700 dark:text-emerald-400"
+                  data-ui="quiet-md.conflict-copy-saved">
+                  {t('quiet_md.conflict.copy_saved', { path: conflict.copySavedRel })}
+                </div>
+              )}
+              {conflict.actionError && (
+                <div className="mt-1 text-destructive" data-ui="quiet-md.conflict-action-error">
+                  {conflict.actionError}
+                </div>
+              )}
+            </div>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <Button
+              data-ui="quiet-md.conflict-save-copy"
+              disabled={conflict.busyAction !== null && conflict.busyAction !== undefined}
+              onClick={() => void handleConflictSaveCopy()}
+              size="sm"
+              type="button"
+              variant="default">
+              {t('quiet_md.conflict.save_copy')}
+            </Button>
+            <Button
+              data-ui="quiet-md.conflict-reload"
+              disabled={conflict.busyAction !== null && conflict.busyAction !== undefined}
+              onClick={() => void handleConflictReloadDisk()}
+              size="sm"
+              type="button"
+              variant="destructive">
+              {t('quiet_md.conflict.reload_disk')}
+            </Button>
+            <Button
+              data-ui="quiet-md.conflict-keep-draft"
+              disabled={conflict.busyAction !== null && conflict.busyAction !== undefined}
+              onClick={handleConflictKeepDraft}
+              size="sm"
+              type="button"
+              variant="outline">
+              {t('quiet_md.conflict.keep_draft')}
+            </Button>
+          </div>
+        </div>
+      )}
       {libraryPath && (
         <iframe
           key={`${libraryPath}:${iframeRev}`}
