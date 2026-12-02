@@ -1,0 +1,18 @@
+[package]
+name = "quiet-sidecar"
+version = "0.1.0"
+edition = "2024"
+description = "JSON-over-stdin sidecar wrapping fdl_core for atomic CAS single-document read/write"
+
+[[bin]]
+name = "quiet-sidecar"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+fdl_core = { path = "/tmp/quiet-m0/quiet/crates/core" }
+quick-xml = "0.37"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10.9"
+uuid = { version = "1.28.0", features = ["v4"] }
