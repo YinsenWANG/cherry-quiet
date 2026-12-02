@@ -73,3 +73,36 @@ printf '%s\n' '{"op":"create","library":"/tmp/lib","id":"d1","kind":"md","title"
 source env.sh   # Node 24.22.3 + cargo
 pnpm install && pnpm dev
 ```
+
+## 6. 按钮遍历记录（v0.2.5 实测）
+
+quiet.md 的界面是 GPUI 画在 canvas 上的，DOM 里查不到按钮，所以用坐标点击 + 控制台错误
+捕获 + 截图来遍历。以下是「+」菜单 10 项在打包版上的结果。
+
+| 菜单项 | 结果 | 说明 |
+|---|---|---|
+| 文档（DocxXML） | ✅ | 新建即落盘为 `.xml` |
+| Markdown | ✅ | 新建即落盘为 `.md` |
+| 画板 | ✅ | 落盘为 `.excalidraw` |
+| 文件夹 | ✅ | 目录真实创建 |
+| 数据库（SQLite） | ⛔ 明确拒绝 | WASM 构建不支持，弹红色提示而非静默 |
+| 导入 Markdown 文件 | ✅ | 弹原生文件对话框（md 过滤）→ sidecar 导入 |
+| 导入文件夹 | ✅ | 弹目录对话框 → 递归导入 |
+| 从其他应用导入 | ✅ | Obsidian / SiYuan / Typora |
+| 导入 DocxXML | ✅ | 文件对话框 + `validate_docxml` 校验 |
+| 从 CSV 新建数据库 | ⛔ 明确拒绝 | 提示使用桌面版 |
+
+侧栏与顶栏控件：文件夹图标、布局切换、库下拉、`+`、网格、搜索、更多、设置 — 均可点开且无控制台错误。
+
+### 遍历方法（可复用）
+
+1. 用 CDP 连上 `--remote-debugging-port`，attach 到主窗口 target
+2. `Input.dispatchMouseEvent` 点击绝对坐标（坐标 = 截图坐标 × 显示缩放）
+3. 每次点击后收集 `Runtime.consoleAPICalled`(error/warning) 与 `Runtime.exceptionThrown`
+4. 截图存档，人工确认界面变化
+5. 每步后按 Esc 关闭弹层，避免状态污染
+
+### 一个教训
+
+v0.2.5 之前「新建不落盘」和「导入无反应」都是**零错误输出**的静默失败：
+console 干净、界面无提示。只跑主流程（编辑已有文档保存）发现不了，必须逐按钮点。

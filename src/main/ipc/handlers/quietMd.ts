@@ -1,4 +1,7 @@
+import { BrowserWindow, dialog } from 'electron'
+
 import { application } from '@application'
+import { t } from '@main/i18n'
 import { QuietSidecarError } from '@main/services/quietSidecar'
 import { IpcError } from '@shared/ipc/errors/IpcError'
 import type { quietMdRequestSchemas } from '@shared/ipc/schemas/quietMd'
@@ -68,9 +71,91 @@ export const quietMdHandlers: IpcHandlersFor<typeof quietMdRequestSchemas> = {
       toIpcError(error)
     }
   },
+  'quiet_md.import_paths': async (input) => {
+    try {
+      return await application.get('QuietSidecarService').importPaths(input)
+    } catch (error) {
+      toIpcError(error)
+    }
+  },
   'quiet_md.recover': async (input) => {
     try {
       return await application.get('QuietSidecarService').recoverLibrary(input.library)
+    } catch (error) {
+      toIpcError(error)
+    }
+  },
+  'quiet_md.pick_folders': async (input) => {
+    const parentWindow = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
+    const options: Electron.OpenDialogOptions = {
+      title: t('dialog.select_folder'),
+      properties: ['openDirectory', 'multiSelections', 'createDirectory'],
+      ...(input?.defaultPath ? { defaultPath: input.defaultPath } : {})
+    }
+    const { canceled, filePaths } = parentWindow
+      ? await dialog.showOpenDialog(parentWindow, options)
+      : await dialog.showOpenDialog(options)
+    if (canceled || filePaths.length === 0) {
+      return { canceled: true, paths: [] }
+    }
+    return { canceled: false, paths: filePaths }
+  },
+  'quiet_md.pick_import_paths': async (input) => {
+    const parentWindow = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
+    let options: Electron.OpenDialogOptions
+    switch (input.kind) {
+      case 'markdown':
+        options = {
+          title: t('dialog.open_file'),
+          properties: ['openFile', 'multiSelections'],
+          filters: [
+            { name: 'Markdown', extensions: ['md', 'markdown', 'mdown'] },
+            { name: t('dialog.all_files'), extensions: ['*'] }
+          ]
+        }
+        break
+      case 'docxml':
+        options = {
+          title: t('dialog.open_file'),
+          properties: ['openFile', 'multiSelections'],
+          filters: [
+            { name: 'DocxXML', extensions: ['xml'] },
+            { name: t('dialog.all_files'), extensions: ['*'] }
+          ]
+        }
+        break
+      case 'folder':
+        options = {
+          title: t('dialog.select_folder'),
+          properties: ['openDirectory']
+        }
+        break
+      case 'siyuan':
+        options = {
+          title: t('dialog.open_file'),
+          properties: ['openFile', 'openDirectory'],
+          filters: [
+            { name: 'SiYuan (.sy.zip)', extensions: ['zip'] },
+            { name: t('dialog.all_files'), extensions: ['*'] }
+          ]
+        }
+        break
+    }
+    if (input.defaultPath) {
+      options.defaultPath = input.defaultPath
+    }
+    const { canceled, filePaths } = parentWindow
+      ? await dialog.showOpenDialog(parentWindow, options)
+      : await dialog.showOpenDialog(options)
+    if (canceled || filePaths.length === 0) {
+      return { canceled: true, paths: [] }
+    }
+    return { canceled: false, paths: filePaths }
+  },
+  'quiet_md.set_library': async (input) => {
+    try {
+      const libraryPath = await application.get('QuietSidecarService').setLibraryPath(input.libraryPath)
+      return { libraryPath }
     } catch (error) {
       toIpcError(error)
     }

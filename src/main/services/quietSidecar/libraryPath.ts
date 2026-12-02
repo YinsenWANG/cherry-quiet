@@ -1,33 +1,68 @@
-import { mkdirSync } from 'node:fs'
+import fs, { mkdirSync } from 'node:fs'
 import path from 'node:path'
 
 import { app } from 'electron'
 
 const LIBRARY_ARG_PREFIX = '--quiet-library='
 
-/**
- * 默认笔记库位置：用户的「文稿」目录下的 Cherry Quiet。
- *
- * 之前这里写死成 /tmp/quiet-m1/cherry-lib —— 那是开发环境的临时路径，
- * 打包后在别人机器上不存在，导致 live-library.qmdb 打包失败、界面报 404。
- */
-export function defaultQuietLibraryDir(): string {
-  return path.join(app.getPath('documents'), 'Cherry Quiet')
+interface PersistedQuietLibraryState {
+  libraryPath?: unknown
 }
 
-/** 确保默认库目录存在；不存在就建一个空库。 */
+/**
+ * Default Quiet library directory under the user's Documents folder (`Cherry Quiet`).
+ */
+export function defaultQuietLibraryDir(documentsDir?: string): string {
+  const baseDir = documentsDir?.trim() || app.getPath('documents')
+  return path.join(baseDir, 'Cherry Quiet')
+}
+
+/** Ensures the target library directory exists, creating it recursively when missing. */
 export function ensureQuietLibraryDir(dir: string): string {
   mkdirSync(dir, { recursive: true })
   return dir
 }
 
 /**
+ * Reads the persisted Quiet library path from disk if the file is valid and
+ * still points to an existing directory; otherwise returns `undefined`.
+ */
+export function readPersistedQuietLibraryDir(stateFilePath: string): string | undefined {
+  try {
+    const raw = fs.readFileSync(stateFilePath, 'utf8')
+    const parsed = JSON.parse(raw) as PersistedQuietLibraryState
+    if (typeof parsed.libraryPath !== 'string' || !parsed.libraryPath.trim()) {
+      return undefined
+    }
+    const resolved = path.resolve(parsed.libraryPath.trim())
+    if (!fs.statSync(resolved).isDirectory()) {
+      return undefined
+    }
+    return resolved
+  } catch {
+    return undefined
+  }
+}
+
+/** Atomically persists the selected Quiet library path to `stateFilePath`. */
+export function writePersistedQuietLibraryDir(stateFilePath: string, libraryPath: string): void {
+  const dir = path.dirname(stateFilePath)
+  mkdirSync(dir, { recursive: true })
+  const tmpPath = `${stateFilePath}.${process.pid}.${Date.now()}.tmp`
+  const payload = `${JSON.stringify({ libraryPath: path.resolve(libraryPath) }, null, 2)}\n`
+  fs.writeFileSync(tmpPath, payload, 'utf8')
+  fs.renameSync(tmpPath, stateFilePath)
+}
+
+/**
  * Resolves the real disk directory backing Quiet.md hosted mode.
- * Precedence: `--quiet-library=<dir>` CLI flag > `CHERRY_QUIET_LIBRARY` env > default `/tmp/quiet-m1/cherry-lib`.
+ * Precedence: `--quiet-library=<dir>` CLI flag > `CHERRY_QUIET_LIBRARY` env > persisted user selection > `~/Documents/Cherry Quiet`.
  */
 export function resolveQuietLibraryDir(
   argv: readonly string[] = process.argv,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  persistedDir?: string,
+  documentsDir?: string
 ): string {
   const arg = argv.find((entry) => entry.startsWith(LIBRARY_ARG_PREFIX))
   if (arg) {
@@ -36,5 +71,6 @@ export function resolveQuietLibraryDir(
   }
   const envDir = env.CHERRY_QUIET_LIBRARY?.trim()
   if (envDir) return path.resolve(envDir)
-  return defaultQuietLibraryDir()
+  if (persistedDir?.trim()) return path.resolve(persistedDir.trim())
+  return defaultQuietLibraryDir(documentsDir)
 }

@@ -4,6 +4,7 @@ import path from 'node:path'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
+import { readPersistedQuietLibraryDir, resolveQuietLibraryDir, writePersistedQuietLibraryDir } from '../libraryPath'
 import { QuietSidecarClient, QuietSidecarError } from '../QuietSidecarService'
 
 const REAL_SIDECAR_BIN = path.resolve(process.cwd(), 'resources/quiet-md-bin/quiet-sidecar')
@@ -723,5 +724,43 @@ process.on('SIGTERM', () => {
     const client = new QuietSidecarClient({ binaryPath: '/nonexistent/quiet-sidecar-bin' })
     await expect(client.start()).rejects.toBeInstanceOf(QuietSidecarError)
     expect(client.getStatus().alive).toBe(false)
+  })
+
+  it('persists and resolves library path with CLI > env > persisted > default precedence', () => {
+    const base = makeTempDir('quiet-lib-state-')
+    const docsDir = path.join(base, 'Documents')
+    const libA = path.join(base, 'lib-a')
+    const libB = path.join(base, 'lib-b')
+    const stateFile = path.join(base, 'state', 'quiet-state.json')
+    fs.mkdirSync(libA, { recursive: true })
+    fs.mkdirSync(libB, { recursive: true })
+
+    expect(readPersistedQuietLibraryDir(stateFile)).toBeUndefined()
+
+    writePersistedQuietLibraryDir(stateFile, libB)
+    expect(readPersistedQuietLibraryDir(stateFile)).toBe(path.resolve(libB))
+
+    // Precedence: persisted wins over default when CLI/env are absent
+    expect(resolveQuietLibraryDir([], {}, readPersistedQuietLibraryDir(stateFile), docsDir)).toBe(path.resolve(libB))
+    // Env wins over persisted
+    expect(
+      resolveQuietLibraryDir([], { CHERRY_QUIET_LIBRARY: libA }, readPersistedQuietLibraryDir(stateFile), docsDir)
+    ).toBe(path.resolve(libA))
+    // CLI flag wins over env and persisted
+    expect(
+      resolveQuietLibraryDir(
+        [`--quiet-library=${libB}`],
+        { CHERRY_QUIET_LIBRARY: libA },
+        readPersistedQuietLibraryDir(stateFile),
+        docsDir
+      )
+    ).toBe(path.resolve(libB))
+
+    // Deleted persisted directory falls back safely to default
+    fs.rmSync(libB, { recursive: true, force: true })
+    expect(readPersistedQuietLibraryDir(stateFile)).toBeUndefined()
+    expect(resolveQuietLibraryDir([], {}, readPersistedQuietLibraryDir(stateFile), docsDir)).toBe(
+      path.join(docsDir, 'Cherry Quiet')
+    )
   })
 })

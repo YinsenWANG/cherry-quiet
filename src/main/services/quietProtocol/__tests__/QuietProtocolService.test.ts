@@ -146,4 +146,57 @@ describe('QuietProtocolService', () => {
     )
     expect(missing.status).toBe(404)
   })
+
+  it('dynamically resolves live-library.qmdb via getter when active library switches', async () => {
+    const dirA = path.join(tempDir, 'switch-a')
+    const dirB = path.join(tempDir, 'switch-b')
+    fs.mkdirSync(dirA, { recursive: true })
+    fs.mkdirSync(dirB, { recursive: true })
+    fs.writeFileSync(path.join(dirA, 'A.md'), '# From A\n')
+    fs.writeFileSync(path.join(dirB, 'B.md'), '# From B\n')
+
+    let activeDir = dirA
+    const getActiveDir = (): string => activeDir
+
+    const unpackNames = async (res: Response): Promise<string[]> => {
+      const buf = Buffer.from(await res.arrayBuffer())
+      const names: string[] = []
+      let off = 0
+      while (off < buf.length) {
+        const pathLen = buf.readUInt32LE(off)
+        off += 4
+        names.push(buf.subarray(off, off + pathLen).toString('utf8'))
+        off += pathLen
+        const dataLen = buf.readUInt32LE(off)
+        off += 4 + dataLen
+      }
+      return names
+    }
+
+    const resA = await handleQuietProtocolRequest(
+      new Request('cherry-quiet://app/live-library.qmdb?t=1'),
+      bundleRoot,
+      getActiveDir
+    )
+    expect(resA.status).toBe(200)
+    expect(await unpackNames(resA)).toEqual(['A.md'])
+
+    activeDir = dirB
+    const resB = await handleQuietProtocolRequest(
+      new Request('cherry-quiet://app/live-library.qmdb?t=2'),
+      bundleRoot,
+      getActiveDir
+    )
+    expect(resB.status).toBe(200)
+    expect(await unpackNames(resB)).toEqual(['B.md'])
+
+    fs.mkdirSync(path.join(dirB, 'EmptyFolder'), { recursive: true })
+    const resEmptyDir = await handleQuietProtocolRequest(
+      new Request('cherry-quiet://app/live-library.qmdb?t=3'),
+      bundleRoot,
+      getActiveDir
+    )
+    expect(resEmptyDir.status).toBe(200)
+    expect(await unpackNames(resEmptyDir)).toContain('EmptyFolder/')
+  })
 })

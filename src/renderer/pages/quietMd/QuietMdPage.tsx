@@ -1,3 +1,4 @@
+import { X } from 'lucide-react'
 import { type FC, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -8,7 +9,6 @@ import { IpcError } from '@shared/ipc/errors/IpcError'
 const logger = loggerService.withContext('QuietMdPage')
 
 export const QUIET_IFRAME_ORIGIN = 'cherry-quiet://app'
-const DEFAULT_QUIET_LIBRARY_PATH = '/tmp/quiet-m1/cherry-lib'
 
 type SaveState = 'idle' | 'saving' | 'saved' | 'failed'
 
@@ -72,6 +72,18 @@ interface IframeImportAssetMessage {
   expectedSha?: string
 }
 
+interface IframePickFoldersMessage {
+  kind: 'pick_folders'
+  reqId: string
+}
+
+interface IframePickImportMessage {
+  kind: 'pick_import'
+  reqId: string
+  importKind: 'markdown' | 'folder' | 'docxml' | 'siyuan'
+  parent?: string
+}
+
 interface IframeReadyMessage {
   kind: 'ready'
   mode?: string
@@ -92,6 +104,8 @@ type IframeMessage =
   | IframeMoveMessage
   | IframeDeleteMessage
   | IframeImportAssetMessage
+  | IframePickFoldersMessage
+  | IframePickImportMessage
   | IframeReadyMessage
   | IframeSaveStatusMessage
 
@@ -99,10 +113,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
 }
 
-function buildIframeSrc(libraryPath: string): string {
+function buildIframeSrc(libraryPath: string, rev: number): string {
   const params = new URLSearchParams({
     mode: 'hosted',
-    library: libraryPath
+    library: libraryPath,
+    rev: String(rev)
   })
   return `${QUIET_IFRAME_ORIGIN}/?${params.toString()}`
 }
@@ -110,11 +125,15 @@ function buildIframeSrc(libraryPath: string): string {
 const QuietMdPage: FC = () => {
   const { t } = useTranslation()
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
-  const libraryPathRef = useRef<string>(DEFAULT_QUIET_LIBRARY_PATH)
+  const libraryPathRef = useRef<string>('')
   const opSeqRef = useRef(0)
+  const pickingFoldersRef = useRef(false)
+  const importingRef = useRef(false)
 
   const [libraryPath, setLibraryPath] = useState<string | null>(null)
+  const [iframeRev, setIframeRev] = useState(0)
   const [saveUi, setSaveUi] = useState<SaveUiState>({ state: 'idle' })
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   useEffect(() => {
     let active = true
@@ -122,8 +141,15 @@ const QuietMdPage: FC = () => {
       .request('quiet_md.status', {})
       .then((status) => {
         if (!active) return
-        const resolved = status.libraryPath?.trim() || DEFAULT_QUIET_LIBRARY_PATH
+        const resolved = status.libraryPath?.trim()
+        if (!resolved) {
+          const msg = status.lastError ?? 'Quiet library path is unavailable'
+          logger.error('Quiet sidecar status did not return a libraryPath', { lastError: status.lastError })
+          setLoadError(msg)
+          return
+        }
         libraryPathRef.current = resolved
+        setLoadError(null)
         setLibraryPath(resolved)
         if (!status.alive) {
           logger.warn('Quiet sidecar is not alive when opening QuietMdPage', {
@@ -133,11 +159,9 @@ const QuietMdPage: FC = () => {
       })
       .catch((error: unknown) => {
         if (!active) return
-        logger.warn('Failed to fetch quiet_md.status; falling back to default library path', {
-          error: error instanceof Error ? error.message : String(error)
-        })
-        libraryPathRef.current = DEFAULT_QUIET_LIBRARY_PATH
-        setLibraryPath(DEFAULT_QUIET_LIBRARY_PATH)
+        const message = error instanceof Error ? error.message : String(error)
+        logger.error('Failed to fetch quiet_md.status', { error: message })
+        setLoadError(message)
       })
     return () => {
       active = false
@@ -160,6 +184,144 @@ const QuietMdPage: FC = () => {
           },
           QUIET_IFRAME_ORIGIN
         )
+        return
+      }
+
+      if (msg.kind === 'pick_folders') {
+        if (typeof msg.reqId !== 'string') return
+        const reqId = msg.reqId
+        if (pickingFoldersRef.current) {
+          iframeWindow.postMessage(
+            { kind: 'pick_folders_result', reqId, canceled: true, paths: [], switched: false },
+            QUIET_IFRAME_ORIGIN
+          )
+          return
+        }
+        pickingFoldersRef.current = true
+        void (async () => {
+          try {
+            const picked = await ipcApi.request('quiet_md.pick_folders', {
+              ...(libraryPathRef.current ? { defaultPath: libraryPathRef.current } : {})
+            })
+            if (picked.canceled || picked.paths.length === 0) {
+              iframeRef.current?.contentWindow?.postMessage(
+                { kind: 'pick_folders_result', reqId, canceled: true, paths: [], switched: false },
+                QUIET_IFRAME_ORIGIN
+              )
+              return
+            }
+            const nextDir = picked.paths[0]
+            const switched = await ipcApi.request('quiet_md.set_library', { libraryPath: nextDir })
+            libraryPathRef.current = switched.libraryPath
+            setLoadError(null)
+            setSaveUi({ state: 'idle' })
+            iframeRef.current?.contentWindow?.postMessage(
+              {
+                kind: 'pick_folders_result',
+                reqId,
+                canceled: false,
+                paths: picked.paths,
+                switched: true
+              },
+              QUIET_IFRAME_ORIGIN
+            )
+            setLibraryPath(switched.libraryPath)
+            setIframeRev((r) => r + 1)
+          } catch (error: unknown) {
+            const message = error instanceof Error ? error.message : String(error)
+            logger.error('Failed to pick or switch Quiet library folder', { error: message })
+            setLoadError(message)
+            iframeRef.current?.contentWindow?.postMessage(
+              { kind: 'pick_folders_result', reqId, canceled: true, paths: [], switched: false },
+              QUIET_IFRAME_ORIGIN
+            )
+          } finally {
+            pickingFoldersRef.current = false
+          }
+        })()
+        return
+      }
+
+      if (msg.kind === 'pick_import') {
+        if (typeof msg.reqId !== 'string') return
+        if (
+          msg.importKind !== 'markdown' &&
+          msg.importKind !== 'folder' &&
+          msg.importKind !== 'docxml' &&
+          msg.importKind !== 'siyuan'
+        ) {
+          return
+        }
+        const reqId = msg.reqId
+        const importKind = msg.importKind
+        const parent = typeof msg.parent === 'string' && msg.parent.trim().length > 0 ? msg.parent.trim() : undefined
+        if (importingRef.current) {
+          iframeWindow.postMessage(
+            { kind: 'pick_import_result', reqId, canceled: true, ok: false, importedCount: 0, reloaded: false },
+            QUIET_IFRAME_ORIGIN
+          )
+          return
+        }
+        importingRef.current = true
+        void (async () => {
+          try {
+            const picked = await ipcApi.request('quiet_md.pick_import_paths', {
+              kind: importKind,
+              ...(libraryPathRef.current ? { defaultPath: libraryPathRef.current } : {})
+            })
+            if (picked.canceled || picked.paths.length === 0) {
+              iframeRef.current?.contentWindow?.postMessage(
+                { kind: 'pick_import_result', reqId, canceled: true, ok: false, importedCount: 0, reloaded: false },
+                QUIET_IFRAME_ORIGIN
+              )
+              return
+            }
+            const library = libraryPathRef.current
+            const opId = `cherry-import-${Date.now()}-${++opSeqRef.current}`
+            setSaveUi({ state: 'saving' })
+            const imported = await ipcApi.request('quiet_md.import_paths', {
+              library,
+              paths: picked.paths,
+              importKind,
+              ...(parent ? { parent } : {}),
+              opId
+            })
+            setLoadError(null)
+            setSaveUi({ state: 'saved' })
+            iframeRef.current?.contentWindow?.postMessage(
+              {
+                kind: 'pick_import_result',
+                reqId,
+                canceled: false,
+                ok: true,
+                importedCount: imported.importedCount,
+                reloaded: true
+              },
+              QUIET_IFRAME_ORIGIN
+            )
+            setIframeRev((r) => r + 1)
+          } catch (error: unknown) {
+            const code = error instanceof IpcError ? error.code : 'UNKNOWN_ERROR'
+            const message = error instanceof Error ? error.message : String(error)
+            logger.error('Failed to import files into Quiet library', { importKind, code, message })
+            setSaveUi({ state: 'failed', code, detail: message })
+            iframeRef.current?.contentWindow?.postMessage(
+              {
+                kind: 'pick_import_result',
+                reqId,
+                canceled: false,
+                ok: false,
+                importedCount: 0,
+                reloaded: false,
+                code,
+                error: message
+              },
+              QUIET_IFRAME_ORIGIN
+            )
+          } finally {
+            importingRef.current = false
+          }
+        })()
         return
       }
 
@@ -206,7 +368,15 @@ const QuietMdPage: FC = () => {
           .then((result) => {
             setSaveUi({ state: 'saved' })
             iframeRef.current?.contentWindow?.postMessage(
-              { kind: 'tree_result', reqId, op: 'create_folder', ok: true, id: result.id, path: result.path },
+              {
+                kind: 'tree_result',
+                reqId,
+                op: 'create_folder',
+                ok: true,
+                id: result.id,
+                path: result.path,
+                ...(result.rel ? { rel: result.rel } : {})
+              },
               QUIET_IFRAME_ORIGIN
             )
           })
@@ -234,6 +404,7 @@ const QuietMdPage: FC = () => {
                 ok: true,
                 id: result.id,
                 path: result.path,
+                ...(result.rel ? { rel: result.rel } : {}),
                 sha256: result.sha256,
                 rewrittenDocs: result.rewrittenDocs
               },
@@ -401,7 +572,8 @@ const QuietMdPage: FC = () => {
               reqId,
               ok: true,
               sha256: result.sha256,
-              path: result.path
+              path: result.path,
+              ...(result.rel ? { rel: result.rel } : {})
             },
             QUIET_IFRAME_ORIGIN
           )
@@ -434,55 +606,63 @@ const QuietMdPage: FC = () => {
     }
   }, [])
 
-  const renderSaveStatus = (): string => {
-    switch (saveUi.state) {
-      case 'saving':
-        return t('quiet_md.save_status.saving')
-      case 'saved':
-        return t('quiet_md.save_status.saved')
-      case 'failed':
-        if (saveUi.code === 'CONFLICT_MODIFIED' || saveUi.code === 'CONFLICT_EXISTS') {
-          return t('quiet_md.save_status.conflict', { detail: saveUi.detail ?? '' })
-        }
-        return t('quiet_md.save_status.failed', { detail: saveUi.detail ?? '' })
-      default:
-        return t('quiet_md.save_status.idle')
+  const errorMessage = (): string | null => {
+    if (loadError) {
+      return t('quiet_md.load_failed', { detail: loadError })
+    }
+    if (saveUi.state === 'failed') {
+      if (saveUi.code === 'CONFLICT_MODIFIED' || saveUi.code === 'CONFLICT_EXISTS') {
+        return t('quiet_md.save_status.conflict', { detail: saveUi.detail ?? '' })
+      }
+      return t('quiet_md.save_status.failed', { detail: saveUi.detail ?? '' })
+    }
+    return null
+  }
+
+  const activeError = errorMessage()
+
+  const dismissError = (): void => {
+    setLoadError(null)
+    if (saveUi.state === 'failed') {
+      setSaveUi({ state: 'idle' })
     }
   }
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden bg-background" data-ui="quiet-md.view">
-      <div
-        className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-muted/50 px-3 py-1.5 text-xs text-muted-foreground"
-        data-ui="quiet-md.banner">
-        <span className="truncate" data-ui="quiet-md.library-path">
-          {t('quiet_md.library_banner', { path: libraryPath ?? DEFAULT_QUIET_LIBRARY_PATH })}
-        </span>
-        <span
-          className={
-            saveUi.state === 'failed'
-              ? 'shrink-0 font-medium text-destructive'
-              : saveUi.state === 'saved'
-                ? 'shrink-0 text-emerald-600 dark:text-emerald-400'
-                : 'shrink-0 text-muted-foreground'
-          }
-          data-save-code={saveUi.code ?? ''}
-          data-save-sha={saveUi.sha256 ?? ''}
-          data-save-status={saveUi.state}
-          data-ui="quiet-md.save-status">
-          {renderSaveStatus()}
-        </span>
-      </div>
+    <div
+      className="relative flex h-full w-full flex-col overflow-hidden bg-background"
+      data-save-code={saveUi.code ?? ''}
+      data-save-sha={saveUi.sha256 ?? ''}
+      data-save-status={saveUi.state}
+      data-ui="quiet-md.view">
       {libraryPath && (
         <iframe
+          key={`${libraryPath}:${iframeRev}`}
           ref={iframeRef}
           allow="clipboard-read; clipboard-write"
           className="min-h-0 w-full flex-1 border-0"
           data-ui="quiet-md.iframe"
           sandbox="allow-scripts allow-same-origin"
-          src={buildIframeSrc(libraryPath)}
+          src={buildIframeSrc(libraryPath, iframeRev)}
           title={t('quiet_md.title')}
         />
+      )}
+      {activeError && (
+        <div
+          className="absolute right-3 bottom-3 z-20 flex max-w-md items-center gap-2 rounded-md border border-destructive/30 bg-background/95 px-3 py-2 text-xs text-destructive shadow-md backdrop-blur-sm"
+          data-save-code={saveUi.code ?? ''}
+          data-save-status={saveUi.state}
+          data-ui="quiet-md.error-notice"
+          role="alert">
+          <span className="min-w-0 flex-1 break-words">{activeError}</span>
+          <button
+            aria-label={t('common.close')}
+            className="shrink-0 rounded p-0.5 text-destructive/70 hover:bg-destructive/10 hover:text-destructive"
+            onClick={dismissError}
+            type="button">
+            <X className="size-3.5" />
+          </button>
+        </div>
       )}
     </div>
   )

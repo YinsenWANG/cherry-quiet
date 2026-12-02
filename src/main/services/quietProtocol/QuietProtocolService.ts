@@ -6,7 +6,6 @@ import { session } from 'electron'
 import { application } from '@application'
 import { loggerService } from '@logger'
 import { BaseService, Injectable, Phase, ServicePhase } from '@main/core/lifecycle'
-import { ensureQuietLibraryDir, resolveQuietLibraryDir } from '@main/services/quietSidecar'
 
 import { CHERRY_QUIET_SCHEME } from './registerSchemes'
 
@@ -97,6 +96,13 @@ export async function packLiveLibraryQmdb(libraryDir: string): Promise<Uint8Arra
 
       const stat = await fs.promises.stat(realPath)
       if (stat.isDirectory()) {
+        if (!entry.name.startsWith('.')) {
+          const dirBuf = Buffer.from(`${rel}/`, 'utf8')
+          const dirLen = Buffer.allocUnsafe(4)
+          dirLen.writeUInt32LE(dirBuf.byteLength, 0)
+          const zeroLen = Buffer.alloc(4)
+          chunks.push(dirLen, dirBuf, zeroLen)
+        }
         await walk(realPath, rel)
       } else if (stat.isFile()) {
         const relBuf = Buffer.from(rel, 'utf8')
@@ -122,7 +128,7 @@ export async function packLiveLibraryQmdb(libraryDir: string): Promise<Uint8Arra
 export async function handleQuietProtocolRequest(
   request: Request,
   bundleRoot: string,
-  liveLibraryRoot?: string
+  liveLibraryRoot?: string | (() => string | undefined)
 ): Promise<Response> {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return new Response('Method Not Allowed', {
@@ -157,11 +163,12 @@ export async function handleQuietProtocolRequest(
   const rel = trimmed.length === 0 ? 'index.html' : trimmed
 
   if (rel === LIVE_LIBRARY_BUNDLE_PATH) {
-    if (!liveLibraryRoot) {
+    const activeLibraryRoot = typeof liveLibraryRoot === 'function' ? liveLibraryRoot() : liveLibraryRoot
+    if (!activeLibraryRoot) {
       return new Response('Not Found', { status: 404 })
     }
     try {
-      const packed = await packLiveLibraryQmdb(liveLibraryRoot)
+      const packed = await packLiveLibraryQmdb(activeLibraryRoot)
       const headers = new Headers({
         'Content-Type': 'application/octet-stream',
         'Content-Length': String(packed.byteLength),
@@ -178,7 +185,7 @@ export async function handleQuietProtocolRequest(
       if (code === 'ENOENT' || code === 'ENOTDIR') {
         return new Response('Not Found', { status: 404 })
       }
-      logger.warn('Failed to pack live quiet library', { liveLibraryRoot, error })
+      logger.warn('Failed to pack live quiet library', { liveLibraryRoot: activeLibraryRoot, error })
       return new Response('Internal Server Error', { status: 500 })
     }
   }
@@ -247,16 +254,16 @@ export async function handleQuietProtocolRequest(
 export class QuietProtocolService extends BaseService {
   protected async onInit(): Promise<void> {
     const bundleRoot = application.getPath('feature.quiet_md.web_bundle')
-    // 默认库目录可能还不存在（首次运行）→ 先建出来，否则 live-library.qmdb 打包失败、界面 404
-    const liveLibraryRoot = ensureQuietLibraryDir(resolveQuietLibraryDir())
+    const getLiveLibraryRoot = (): string => application.get('QuietSidecarService').getLibraryPath()
+    const initialLibraryRoot = getLiveLibraryRoot()
     session.defaultSession.protocol.handle(CHERRY_QUIET_SCHEME, (request) =>
-      handleQuietProtocolRequest(request, bundleRoot, liveLibraryRoot)
+      handleQuietProtocolRequest(request, bundleRoot, getLiveLibraryRoot)
     )
     this.registerDisposable(() => session.defaultSession.protocol.unhandle(CHERRY_QUIET_SCHEME))
     logger.info('Quiet protocol handler registered', {
       scheme: CHERRY_QUIET_SCHEME,
       bundleRoot,
-      liveLibraryRoot
+      liveLibraryRoot: initialLibraryRoot
     })
   }
 }

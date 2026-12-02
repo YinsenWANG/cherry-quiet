@@ -1,12 +1,18 @@
 import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process'
 import fs from 'node:fs'
+import path from 'node:path'
 import readline from 'node:readline'
 
 import { application } from '@application'
 import { loggerService } from '@logger'
 import { BaseService, Injectable, Phase, ServicePhase } from '@main/core/lifecycle'
 
-import { resolveQuietLibraryDir } from './libraryPath'
+import {
+  ensureQuietLibraryDir,
+  readPersistedQuietLibraryDir,
+  resolveQuietLibraryDir,
+  writePersistedQuietLibraryDir
+} from './libraryPath'
 import { hasQuietSidecarSelftestFlag, runQuietSidecarSelftest } from './runSelftest'
 
 const logger = loggerService.withContext('QuietSidecarService')
@@ -30,6 +36,7 @@ export interface QuietSidecarSaveDocInput {
 export interface QuietSidecarSaveDocResult {
   id: string
   path: string
+  rel?: string
   sha256: string
   opId?: string
   replayed?: boolean
@@ -47,6 +54,7 @@ export interface QuietSidecarCreateFolderInput {
 export interface QuietSidecarCreateFolderResult {
   id: string
   path: string
+  rel?: string
   opId?: string
   replayed?: boolean
   recovered?: boolean
@@ -71,6 +79,7 @@ export interface QuietSidecarMoveInput {
 export interface QuietSidecarTreeMutationResult {
   id: string
   path: string
+  rel?: string
   sha256: string
   opId?: string
   replayed?: boolean
@@ -157,6 +166,24 @@ export interface QuietSidecarImportAssetResult {
   recovered?: boolean
 }
 
+export interface QuietSidecarImportPathsInput {
+  library: string
+  paths: string[]
+  importKind: 'markdown' | 'folder' | 'docxml' | 'siyuan'
+  parent?: string
+  opId?: string
+}
+
+export interface QuietSidecarImportPathsResult {
+  id: string
+  path: string
+  rel?: string
+  importedCount: number
+  createdPaths: string[]
+  failedCount?: number
+  opId?: string
+}
+
 export interface QuietSidecarRecoverItem {
   op_id: string
   doc_id: string
@@ -241,6 +268,7 @@ interface RawOkResponse {
   request_id?: string
   id: string
   path: string
+  rel?: string
   sha256: string
   op_id?: string
   replayed?: boolean
@@ -262,6 +290,9 @@ interface RawOkResponse {
   source_id?: string
   copied_count?: number
   copied_items?: QuietSidecarDuplicateCompletedItem[]
+  imported_count?: number
+  created_paths?: string[]
+  failed_count?: number
   // Recovery report fields (returned by `op: "recover"`)
   library?: string
   scanned?: number
@@ -478,6 +509,7 @@ export class QuietSidecarClient {
     return {
       id: response.id,
       path: response.path,
+      ...(response.rel !== undefined ? { rel: response.rel } : {}),
       sha256: response.sha256,
       ...(response.op_id !== undefined ? { opId: response.op_id } : {}),
       ...(response.replayed !== undefined ? { replayed: response.replayed } : {}),
@@ -523,6 +555,7 @@ export class QuietSidecarClient {
     return {
       id: response.id,
       path: response.path,
+      ...(response.rel !== undefined ? { rel: response.rel } : {}),
       ...(response.op_id !== undefined ? { opId: response.op_id } : {}),
       ...(response.replayed !== undefined ? { replayed: response.replayed } : {}),
       ...(response.recovered !== undefined ? { recovered: response.recovered } : {})
@@ -549,6 +582,7 @@ export class QuietSidecarClient {
     return {
       id: response.id,
       path: response.path,
+      ...(response.rel !== undefined ? { rel: response.rel } : {}),
       sha256: response.sha256,
       ...(response.op_id !== undefined ? { opId: response.op_id } : {}),
       ...(response.replayed !== undefined ? { replayed: response.replayed } : {}),
@@ -687,6 +721,32 @@ export class QuietSidecarClient {
     }
   }
 
+  public async importPaths(input: QuietSidecarImportPathsInput): Promise<QuietSidecarImportPathsResult> {
+    const payload: Record<string, unknown> = {
+      op: 'import_paths',
+      library: input.library,
+      paths: input.paths,
+      import_kind: input.importKind
+    }
+    if (input.parent !== undefined && input.parent.trim().length > 0) payload.parent = input.parent
+    if (input.opId !== undefined) payload.op_id = input.opId
+
+    const response = await this.sendRaw(payload)
+    if (!response.ok) {
+      throw new QuietSidecarError(response.code, response.error ?? response.code, response.op_id)
+    }
+
+    return {
+      id: response.id,
+      path: response.path,
+      ...(response.rel !== undefined ? { rel: response.rel } : {}),
+      importedCount: response.imported_count ?? 0,
+      createdPaths: response.created_paths ?? [],
+      ...(response.failed_count !== undefined ? { failedCount: response.failed_count } : {}),
+      ...(response.op_id !== undefined ? { opId: response.op_id } : {})
+    }
+  }
+
   public async recoverLibrary(library: string): Promise<QuietSidecarRecoverResult> {
     const response = await this.sendRaw({
       op: 'recover',
@@ -713,6 +773,16 @@ export class QuietSidecarClient {
       recovered: 0,
       conflicts: 0,
       items: []
+    }
+  }
+
+  public async initLibrary(library: string): Promise<void> {
+    const response = await this.sendRaw({
+      op: 'init_library',
+      library
+    })
+    if (!response.ok) {
+      throw new QuietSidecarError(response.code, response.error ?? response.code, response.op_id)
     }
   }
 
@@ -928,15 +998,36 @@ export class QuietSidecarClient {
 @ServicePhase(Phase.BeforeReady)
 export class QuietSidecarService extends BaseService {
   private client: QuietSidecarClient | null = null
+  private activeLibraryPath: string | null = null
+  private stateFilePath: string | null = null
 
   protected async onInit(): Promise<void> {
+    this.stateFilePath = application.getPath('feature.quiet_md.state_file')
+    const persisted = readPersistedQuietLibraryDir(this.stateFilePath)
+    const documentsDir = application.getPath('sys.documents')
+    const resolved = resolveQuietLibraryDir(process.argv, process.env, persisted, documentsDir)
+    this.activeLibraryPath = ensureQuietLibraryDir(resolved)
+
     const binaryPath = application.getPath('feature.quiet_md.sidecar_file')
     this.client = new QuietSidecarClient({ binaryPath })
 
     try {
       await this.client.start()
+      await this.ensureLibraryInitialized(this.activeLibraryPath)
     } catch (error) {
       logger.error('Failed to start quiet sidecar during init', error as Error)
+    }
+  }
+
+  private async ensureLibraryInitialized(libraryPath: string): Promise<void> {
+    if (!this.client?.isAlive()) return
+    try {
+      await this.client.initLibrary(libraryPath)
+    } catch (error) {
+      logger.warn('Failed to initialize Quiet library metadata via sidecar', {
+        libraryPath,
+        error: error instanceof Error ? error.message : String(error)
+      })
     }
   }
 
@@ -957,8 +1048,48 @@ export class QuietSidecarService extends BaseService {
     this.client = null
   }
 
+  public getLibraryPath(): string {
+    if (this.activeLibraryPath) return this.activeLibraryPath
+    const resolved = resolveQuietLibraryDir(process.argv, process.env, undefined, application.getPath('sys.documents'))
+    this.activeLibraryPath = ensureQuietLibraryDir(resolved)
+    return this.activeLibraryPath
+  }
+
+  public async setLibraryPath(nextPath: string): Promise<string> {
+    const trimmed = nextPath.trim()
+    if (!trimmed) {
+      throw new QuietSidecarError('INVALID_PATH', 'Library path must not be empty')
+    }
+    const resolved = path.resolve(trimmed)
+    let stat: fs.Stats
+    try {
+      stat = fs.statSync(resolved)
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new QuietSidecarError('INVALID_PATH', `Library directory does not exist: ${detail}`)
+    }
+    if (!stat.isDirectory()) {
+      throw new QuietSidecarError('INVALID_PATH', `Library path is not a directory: ${resolved}`)
+    }
+
+    await this.ensureLibraryInitialized(resolved)
+    this.activeLibraryPath = resolved
+    if (this.stateFilePath) {
+      try {
+        writePersistedQuietLibraryDir(this.stateFilePath, resolved)
+      } catch (error) {
+        logger.warn('Failed to persist selected Quiet library path', {
+          stateFilePath: this.stateFilePath,
+          error: error instanceof Error ? error.message : String(error)
+        })
+      }
+    }
+    logger.info('Switched active Quiet library directory', { libraryPath: resolved })
+    return resolved
+  }
+
   public getStatus(): QuietSidecarStatus {
-    const libraryPath = resolveQuietLibraryDir()
+    const libraryPath = this.getLibraryPath()
     if (!this.client) {
       return {
         alive: false,
@@ -1032,6 +1163,13 @@ export class QuietSidecarService extends BaseService {
       throw new QuietSidecarError('SIDECAR_NOT_RUNNING', 'QuietSidecarService has not been initialized')
     }
     return this.client.importAsset(input)
+  }
+
+  public async importPaths(input: QuietSidecarImportPathsInput): Promise<QuietSidecarImportPathsResult> {
+    if (!this.client) {
+      throw new QuietSidecarError('SIDECAR_NOT_RUNNING', 'QuietSidecarService has not been initialized')
+    }
+    return this.client.importPaths(input)
   }
 
   public async recoverLibrary(library: string): Promise<QuietSidecarRecoverResult> {

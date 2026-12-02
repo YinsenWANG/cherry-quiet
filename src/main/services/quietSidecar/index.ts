@@ -1,4 +1,10 @@
-export { defaultQuietLibraryDir, ensureQuietLibraryDir, resolveQuietLibraryDir } from './libraryPath'
+export {
+  defaultQuietLibraryDir,
+  ensureQuietLibraryDir,
+  readPersistedQuietLibraryDir,
+  resolveQuietLibraryDir,
+  writePersistedQuietLibraryDir
+} from './libraryPath'
 export {
   DEFAULT_GRACEFUL_SHUTDOWN_MS,
   DEFAULT_REQUEST_TIMEOUT_MS,
@@ -14,6 +20,8 @@ export {
   QuietSidecarError,
   type QuietSidecarImportAssetInput,
   type QuietSidecarImportAssetResult,
+  type QuietSidecarImportPathsInput,
+  type QuietSidecarImportPathsResult,
   type QuietSidecarMoveInput,
   type QuietSidecarReadDocInput,
   type QuietSidecarReadDocResult,

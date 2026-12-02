@@ -6,8 +6,25 @@ import { IpcError, IpcErrorCode } from '@shared/ipc/errors/IpcError'
 import { quietMdErrorCodes } from '@shared/ipc/errors/quietMd'
 import { quietMdRequestSchemas } from '@shared/ipc/schemas/quietMd'
 
-const { appGetMock } = vi.hoisted(() => ({
-  appGetMock: vi.fn()
+const { appGetMock, showOpenDialogMock, getFocusedWindowMock, getAllWindowsMock } = vi.hoisted(() => ({
+  appGetMock: vi.fn(),
+  showOpenDialogMock: vi.fn(),
+  getFocusedWindowMock: vi.fn(),
+  getAllWindowsMock: vi.fn(() => [])
+}))
+
+vi.mock('electron', () => ({
+  BrowserWindow: {
+    getFocusedWindow: getFocusedWindowMock,
+    getAllWindows: getAllWindowsMock
+  },
+  dialog: {
+    showOpenDialog: showOpenDialogMock
+  }
+}))
+
+vi.mock('@main/i18n', () => ({
+  t: (key: string) => key
 }))
 
 vi.mock('@application', () => ({ application: { get: appGetMock } }))
@@ -23,7 +40,9 @@ const sidecarService = {
   deleteEntry: vi.fn(),
   duplicateEntry: vi.fn(),
   importAsset: vi.fn(),
+  importPaths: vi.fn(),
   recoverLibrary: vi.fn(),
+  setLibraryPath: vi.fn(),
   getStatus: vi.fn()
 }
 
@@ -184,5 +203,75 @@ describe('quietMdHandlers', () => {
     ).rejects.toMatchObject({
       code: quietMdErrorCodes.CONFLICT_EXISTS
     })
+  })
+
+  it('picks folders via Electron dialog and returns canceled cleanly when dismissed', async () => {
+    showOpenDialogMock
+      .mockResolvedValueOnce({ canceled: false, filePaths: ['/tmp/lib-b'] })
+      .mockResolvedValueOnce({ canceled: true, filePaths: [] })
+
+    const picked = await router.dispatch('quiet_md.pick_folders', { defaultPath: '/tmp/lib-a' }, ctx)
+    expect(picked).toEqual({ canceled: false, paths: ['/tmp/lib-b'] })
+    expect(showOpenDialogMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        defaultPath: '/tmp/lib-a',
+        properties: expect.arrayContaining(['openDirectory', 'multiSelections'])
+      })
+    )
+
+    const canceled = await router.dispatch('quiet_md.pick_folders', {}, ctx)
+    expect(canceled).toEqual({ canceled: true, paths: [] })
+  })
+
+  it('switches active library via quiet_md.set_library and propagates INVALID_PATH', async () => {
+    sidecarService.setLibraryPath.mockResolvedValueOnce('/tmp/lib-b')
+    expect(await router.dispatch('quiet_md.set_library', { libraryPath: '/tmp/lib-b' }, ctx)).toEqual({
+      libraryPath: '/tmp/lib-b'
+    })
+
+    sidecarService.setLibraryPath.mockRejectedValueOnce(
+      new QuietSidecarError('INVALID_PATH', 'Library directory does not exist')
+    )
+    await expect(
+      router.dispatch('quiet_md.set_library', { libraryPath: '/tmp/missing-dir' }, ctx)
+    ).rejects.toMatchObject({
+      code: quietMdErrorCodes.INVALID_PATH
+    })
+  })
+
+  it('picks import paths with kind-specific dialog options and forwards quiet_md.import_paths', async () => {
+    showOpenDialogMock
+      .mockResolvedValueOnce({ canceled: false, filePaths: ['/tmp/ext/Note.md'] })
+      .mockResolvedValueOnce({ canceled: true, filePaths: [] })
+
+    const picked = await router.dispatch(
+      'quiet_md.pick_import_paths',
+      { kind: 'markdown', defaultPath: '/tmp/lib-a' },
+      ctx
+    )
+    expect(picked).toEqual({ canceled: false, paths: ['/tmp/ext/Note.md'] })
+    expect(showOpenDialogMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        defaultPath: '/tmp/lib-a',
+        properties: expect.arrayContaining(['openFile', 'multiSelections'])
+      })
+    )
+
+    const canceled = await router.dispatch('quiet_md.pick_import_paths', { kind: 'folder' }, ctx)
+    expect(canceled).toEqual({ canceled: true, paths: [] })
+
+    sidecarService.importPaths.mockResolvedValueOnce({
+      id: 'doc-imp-1',
+      path: '/tmp/lib-a/Note.md',
+      rel: 'Note.md',
+      importedCount: 1,
+      createdPaths: ['/tmp/lib-a/Note.md']
+    })
+    const imported = await router.dispatch(
+      'quiet_md.import_paths',
+      { library: '/tmp/lib-a', paths: ['/tmp/ext/Note.md'], importKind: 'markdown' },
+      ctx
+    )
+    expect(imported).toMatchObject({ importedCount: 1, rel: 'Note.md' })
   })
 })

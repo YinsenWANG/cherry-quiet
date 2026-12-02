@@ -114,6 +114,7 @@ export function buildPathRegistry() {
     'feature.quiet_md.sidecar_file': app.isPackaged
       ? path.join(appExtraResources, 'quiet-md-bin', quietSidecarFilename)
       : path.join(appRootResources, 'quiet-md-bin', quietSidecarFilename),
+    'feature.quiet_md.state_file': path.join(appUserDataData, 'quiet-md', 'state.json'),
 
     'feature.external_app.native_file': path.join(
       appRootResources,

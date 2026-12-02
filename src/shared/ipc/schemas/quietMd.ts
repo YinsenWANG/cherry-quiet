@@ -16,6 +16,7 @@ const saveDocInput = z.object({
 const saveDocOutput = z.object({
   id: z.string(),
   path: z.string(),
+  rel: z.string().optional(),
   sha256: z.string(),
   opId: z.string().optional(),
   replayed: z.boolean().optional(),
@@ -33,6 +34,7 @@ const createFolderInput = z.object({
 const createFolderOutput = z.object({
   id: z.string(),
   path: z.string(),
+  rel: z.string().optional(),
   opId: z.string().optional(),
   replayed: z.boolean().optional(),
   recovered: z.boolean().optional()
@@ -57,6 +59,7 @@ const moveEntryInput = z.object({
 const treeMutationOutput = z.object({
   id: z.string(),
   path: z.string(),
+  rel: z.string().optional(),
   sha256: z.string(),
   opId: z.string().optional(),
   replayed: z.boolean().optional(),
@@ -195,6 +198,53 @@ const readDocOutput = z.object({
   body: z.string()
 })
 
+const pickFoldersInput = z.object({
+  defaultPath: z.string().optional()
+})
+
+const pickFoldersOutput = z.object({
+  canceled: z.boolean(),
+  paths: z.array(z.string())
+})
+
+const pickImportKindSchema = z.enum(['markdown', 'folder', 'docxml', 'siyuan'])
+
+const pickImportPathsInput = z.object({
+  kind: pickImportKindSchema,
+  defaultPath: z.string().optional()
+})
+
+const pickImportPathsOutput = z.object({
+  canceled: z.boolean(),
+  paths: z.array(z.string())
+})
+
+const importPathsInput = z.object({
+  library: z.string().min(1),
+  paths: z.array(z.string().min(1)).min(1),
+  importKind: pickImportKindSchema,
+  parent: z.string().optional(),
+  opId: z.string().optional()
+})
+
+const importPathsOutput = z.object({
+  id: z.string(),
+  path: z.string(),
+  rel: z.string().optional(),
+  importedCount: z.number(),
+  createdPaths: z.array(z.string()),
+  failedCount: z.number().optional(),
+  opId: z.string().optional()
+})
+
+const setLibraryInput = z.object({
+  libraryPath: z.string().min(1)
+})
+
+const setLibraryOutput = z.object({
+  libraryPath: z.string()
+})
+
 const statusOutput = z.object({
   alive: z.boolean(),
   pid: z.number().nullable(),
@@ -220,6 +270,10 @@ export const quietMdRequestSchemas = {
   'quiet_md.delete': defineRoute({ input: deleteEntryInput, output: deleteEntryOutput }),
   'quiet_md.duplicate': defineRoute({ input: duplicateEntryInput, output: duplicateEntryOutput }),
   'quiet_md.import_asset': defineRoute({ input: importAssetInput, output: importAssetOutput }),
+  'quiet_md.import_paths': defineRoute({ input: importPathsInput, output: importPathsOutput }),
   'quiet_md.recover': defineRoute({ input: recoverInput, output: recoverOutput }),
+  'quiet_md.pick_folders': defineRoute({ input: pickFoldersInput.optional(), output: pickFoldersOutput }),
+  'quiet_md.pick_import_paths': defineRoute({ input: pickImportPathsInput, output: pickImportPathsOutput }),
+  'quiet_md.set_library': defineRoute({ input: setLibraryInput, output: setLibraryOutput }),
   'quiet_md.status': defineRoute({ input: z.object({}).optional(), output: statusOutput })
 }
