@@ -292,4 +292,23 @@ describe('quietMdHandlers', () => {
     const canceled = await router.dispatch('quiet_md.pick_asset_paths', { kind: 'file' }, ctx)
     expect(canceled).toEqual({ canceled: true, paths: [] })
   })
+
+  it('prevents nested open dialogs by immediately canceling concurrent picker requests', async () => {
+    let resolveFirst!: (value: { canceled: boolean; filePaths: string[] }) => void
+    showOpenDialogMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve
+        })
+    )
+
+    const firstPromise = router.dispatch('quiet_md.pick_folders', { defaultPath: '/tmp/lib-a' }, ctx)
+    const secondResult = await router.dispatch('quiet_md.pick_folders', { defaultPath: '/tmp/lib-a' }, ctx)
+
+    expect(secondResult).toEqual({ canceled: true, paths: [] })
+    expect(showOpenDialogMock).toHaveBeenCalledTimes(1)
+
+    resolveFirst({ canceled: false, filePaths: ['/tmp/lib-b'] })
+    expect(await firstPromise).toEqual({ canceled: false, paths: ['/tmp/lib-b'] })
+  })
 })

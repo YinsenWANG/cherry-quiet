@@ -4001,6 +4001,7 @@
   "quiet_md.load_failed": "Αποτυχία φόρτωσης βιβλιοθήκης: {{detail}}",
   "quiet_md.save_status.conflict": "Διένεξη αποθήκευσης (διατηρήθηκε ο δίσκος): {{detail}}",
   "quiet_md.save_status.failed": "Αποτυχία αποθήκευσης: {{detail}}",
+  "quiet_md.switching_library": "Εναλλαγή βιβλιοθήκης…",
   "quiet_md.title": "Quiet Notes",
   "recycle_bin.already_moved": "Βρίσκεται ήδη στο αρχείο",
   "recycle_bin.delete.busy": "Σταματήστε τη δημιουργία πριν διαγράψετε οριστικά αυτή τη συνομιλία.",

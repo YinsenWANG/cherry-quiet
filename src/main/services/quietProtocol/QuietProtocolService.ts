@@ -44,6 +44,35 @@ const SKIP_QUIET_INTERNAL_ENTRIES = new Set([
   'sidecar-ids.json',
   'sidecar-op-receipts.json'
 ])
+const MAX_WALK_DEPTH = 64
+const MAX_INLINE_ASSET_BYTES = 8 * 1024 * 1024
+const MAX_INLINE_FILE_BYTES = 16 * 1024 * 1024
+const MAX_TOTAL_PACK_BYTES = 128 * 1024 * 1024
+const EVENT_LOOP_YIELD_BUDGET_MS = 16
+
+interface SerializedError {
+  name: string
+  message: string
+  code?: string
+  stack?: string
+}
+
+function serializeError(error: unknown): SerializedError {
+  if (error instanceof Error) {
+    const code = (error as NodeJS.ErrnoException).code
+    return {
+      name: error.name,
+      message: error.message,
+      ...(code !== undefined ? { code: String(code) } : {}),
+      ...(error.stack ? { stack: error.stack } : {})
+    }
+  }
+  return { name: 'UnknownError', message: String(error) }
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve))
+}
 
 export function getQuietMimeType(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase()
@@ -78,58 +107,214 @@ function shouldSkipLibraryEntry(relPath: string, name: string): boolean {
  * Packs a real disk Quiet library directory into the uncompressed `.qmdb` wire
  * format (`[u32 LE pathLen][utf8 relPath][u32 LE dataLen][bytes]...`) consumed
  * by quiet.md's WASM `unpack()` loader.
+ *
+ * Tolerates symlink cycles, unreadable files/subdirectories, and oversized files
+ * by logging structured warnings and degrading gracefully instead of failing the
+ * whole library, and yields cooperatively to avoid blocking the main thread.
  */
-export async function packLiveLibraryQmdb(libraryDir: string): Promise<Uint8Array> {
+export async function packLiveLibraryQmdb(
+  libraryDir: string,
+  scanState?: { currentPath?: string }
+): Promise<Uint8Array> {
+  const startedAt = performance.now()
+  if (scanState) scanState.currentPath = libraryDir
   const rootReal = await fs.promises.realpath(libraryDir)
+  if (scanState) scanState.currentPath = rootReal
   const rootStat = await fs.promises.stat(rootReal)
   if (!rootStat.isDirectory()) {
     const err = new Error(`Not a directory: ${libraryDir}`) as NodeJS.ErrnoException
     err.code = 'ENOTDIR'
     throw err
   }
+  await fs.promises.access(rootReal, fs.constants.R_OK)
 
-  const chunks: Buffer[] = []
+  const chunks: Uint8Array[] = []
+  let totalBytes = 0
+  let packedFiles = 0
+  let skippedCount = 0
+  const lazyAssetPaths: string[] = []
+  const visitedDirs = new Set<string>([rootReal])
+  let lastYieldAt = performance.now()
 
-  const walk = async (absDir: string, relPrefix: string): Promise<void> => {
-    const entries = await fs.promises.readdir(absDir, { withFileTypes: true })
+  const maybeYield = async (): Promise<void> => {
+    if (performance.now() - lastYieldAt >= EVENT_LOOP_YIELD_BUDGET_MS) {
+      await yieldToEventLoop()
+      lastYieldAt = performance.now()
+    }
+  }
+
+  const pushEntry = (rel: string, data: Uint8Array): void => {
+    const relBuf = Buffer.from(rel, 'utf8')
+    const relLen = Buffer.allocUnsafe(4)
+    relLen.writeUInt32LE(relBuf.byteLength, 0)
+    const dataLen = Buffer.allocUnsafe(4)
+    dataLen.writeUInt32LE(data.byteLength, 0)
+    chunks.push(relLen, relBuf, dataLen)
+    totalBytes += 8 + relBuf.byteLength
+    if (data.byteLength > 0) {
+      chunks.push(data)
+      totalBytes += data.byteLength
+    }
+  }
+
+  const walk = async (absDir: string, relPrefix: string, depth: number): Promise<void> => {
+    if (depth > MAX_WALK_DEPTH) {
+      skippedCount++
+      logger.warn('Skipping directory exceeding max walk depth while packing live quiet library', {
+        liveLibraryRoot: libraryDir,
+        relPath: relPrefix,
+        absPath: absDir,
+        maxDepth: MAX_WALK_DEPTH
+      })
+      return
+    }
+
+    if (scanState) scanState.currentPath = absDir
+    let entries: fs.Dirent[]
+    try {
+      entries = await fs.promises.readdir(absDir, { withFileTypes: true })
+    } catch (error) {
+      if (depth === 0) throw error
+      skippedCount++
+      logger.warn('Skipping unreadable directory while packing live quiet library', {
+        liveLibraryRoot: libraryDir,
+        relPath: relPrefix,
+        absPath: absDir,
+        error: serializeError(error)
+      })
+      return
+    }
+
     entries.sort((a, b) => a.name.localeCompare(b.name))
     for (const entry of entries) {
+      await maybeYield()
       const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name
       if (shouldSkipLibraryEntry(rel, entry.name)) continue
 
       const absPath = path.join(absDir, entry.name)
+      if (scanState) scanState.currentPath = absPath
       let realPath: string
       try {
         realPath = await fs.promises.realpath(absPath)
-      } catch {
+      } catch (error) {
+        skippedCount++
+        logger.warn('Skipping unresolvable entry while packing live quiet library', {
+          liveLibraryRoot: libraryDir,
+          relPath: rel,
+          absPath,
+          error: serializeError(error)
+        })
         continue
       }
       if (!isWithinRoot(realPath, rootReal)) continue
 
-      const stat = await fs.promises.stat(realPath)
+      let stat: fs.Stats
+      try {
+        stat = await fs.promises.stat(realPath)
+      } catch (error) {
+        skippedCount++
+        logger.warn('Skipping unstatable entry while packing live quiet library', {
+          liveLibraryRoot: libraryDir,
+          relPath: rel,
+          absPath,
+          realPath,
+          error: serializeError(error)
+        })
+        continue
+      }
+
       if (stat.isDirectory()) {
-        if (!entry.name.startsWith('.')) {
-          const dirBuf = Buffer.from(`${rel}/`, 'utf8')
-          const dirLen = Buffer.allocUnsafe(4)
-          dirLen.writeUInt32LE(dirBuf.byteLength, 0)
-          const zeroLen = Buffer.alloc(4)
-          chunks.push(dirLen, dirBuf, zeroLen)
+        if (visitedDirs.has(realPath)) {
+          skippedCount++
+          logger.warn('Skipping cyclic or duplicate directory symlink while packing live quiet library', {
+            liveLibraryRoot: libraryDir,
+            relPath: rel,
+            absPath,
+            realPath
+          })
+          continue
         }
-        await walk(realPath, rel)
+        visitedDirs.add(realPath)
+        if (!entry.name.startsWith('.')) {
+          pushEntry(`${rel}/`, Buffer.alloc(0))
+        }
+        await walk(realPath, rel, depth + 1)
       } else if (stat.isFile()) {
-        const relBuf = Buffer.from(rel, 'utf8')
-        const dataBuf = await fs.promises.readFile(realPath)
-        const relLen = Buffer.allocUnsafe(4)
-        relLen.writeUInt32LE(relBuf.byteLength, 0)
-        const dataLen = Buffer.allocUnsafe(4)
-        dataLen.writeUInt32LE(dataBuf.byteLength, 0)
-        chunks.push(relLen, relBuf, dataLen, dataBuf)
+        const isAsset = rel.startsWith('.assets/')
+        if (isAsset && stat.size > MAX_INLINE_ASSET_BYTES) {
+          lazyAssetPaths.push(rel)
+          continue
+        }
+        if (stat.size > MAX_INLINE_FILE_BYTES) {
+          skippedCount++
+          logger.warn('Skipping oversized file while packing live quiet library', {
+            liveLibraryRoot: libraryDir,
+            relPath: rel,
+            absPath,
+            sizeBytes: stat.size,
+            maxInlineBytes: MAX_INLINE_FILE_BYTES
+          })
+          continue
+        }
+        if (totalBytes + stat.size > MAX_TOTAL_PACK_BYTES) {
+          skippedCount++
+          logger.warn('Skipping file because live quiet library bundle reached size cap', {
+            liveLibraryRoot: libraryDir,
+            relPath: rel,
+            absPath,
+            sizeBytes: stat.size,
+            totalBytes,
+            maxTotalBytes: MAX_TOTAL_PACK_BYTES
+          })
+          continue
+        }
+        let dataBuf: Buffer
+        try {
+          dataBuf = await fs.promises.readFile(realPath)
+        } catch (error) {
+          skippedCount++
+          logger.warn('Skipping unreadable file while packing live quiet library', {
+            liveLibraryRoot: libraryDir,
+            relPath: rel,
+            absPath,
+            realPath,
+            error: serializeError(error)
+          })
+          continue
+        }
+        pushEntry(rel, dataBuf)
+        packedFiles++
       }
     }
   }
 
-  await walk(rootReal, '')
-  return new Uint8Array(Buffer.concat(chunks))
+  await walk(rootReal, '', 0)
+
+  if (lazyAssetPaths.length > 0) {
+    pushEntry('.web/lazy', Buffer.from(`${lazyAssetPaths.join('\n')}\n`, 'utf8'))
+  }
+
+  // Single allocation + time-sliced copy avoids sync Buffer.concat + Uint8Array double-copy stalls.
+  const out = new Uint8Array(totalBytes)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+    await maybeYield()
+  }
+
+  if (skippedCount > 0 || lazyAssetPaths.length > 0) {
+    logger.info('Packed live quiet library with degradations', {
+      liveLibraryRoot: libraryDir,
+      packedFiles,
+      skippedCount,
+      lazyAssets: lazyAssetPaths.length,
+      totalBytes,
+      durationMs: Math.round(performance.now() - startedAt)
+    })
+  }
+
+  return out
 }
 
 /**
@@ -179,8 +364,9 @@ export async function handleQuietProtocolRequest(
     if (!activeLibraryRoot) {
       return new Response('Not Found', { status: 404 })
     }
+    const scanState: { currentPath?: string } = { currentPath: activeLibraryRoot }
     try {
-      const packed = await packLiveLibraryQmdb(activeLibraryRoot)
+      const packed = await packLiveLibraryQmdb(activeLibraryRoot, scanState)
       const headers = new Headers({
         'Content-Type': 'application/octet-stream',
         'Content-Length': String(packed.byteLength),
@@ -193,11 +379,28 @@ export async function handleQuietProtocolRequest(
       }
       return new Response(packed as unknown as BodyInit, { status: 200, headers })
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code === 'ENOENT' || code === 'ENOTDIR') {
+      const details = serializeError(error)
+      if (details.code === 'ENOENT' || details.code === 'ENOTDIR') {
+        logger.warn('Live quiet library directory missing or not a directory', {
+          liveLibraryRoot: activeLibraryRoot,
+          currentPath: scanState.currentPath,
+          error: details
+        })
         return new Response('Not Found', { status: 404 })
       }
-      logger.warn('Failed to pack live quiet library', { liveLibraryRoot: activeLibraryRoot, error })
+      if (details.code === 'EACCES' || details.code === 'EPERM') {
+        logger.error('Permission denied packing live quiet library root', {
+          liveLibraryRoot: activeLibraryRoot,
+          currentPath: scanState.currentPath,
+          error: details
+        })
+        return new Response('Forbidden', { status: 403 })
+      }
+      logger.error('Failed to pack live quiet library', {
+        liveLibraryRoot: activeLibraryRoot,
+        currentPath: scanState.currentPath,
+        error: details
+      })
       return new Response('Internal Server Error', { status: 500 })
     }
   }

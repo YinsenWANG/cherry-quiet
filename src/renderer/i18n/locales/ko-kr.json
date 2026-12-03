@@ -4001,6 +4001,7 @@
   "quiet_md.load_failed": "라이브러리를 불러오지 못했습니다: {{detail}}",
   "quiet_md.save_status.conflict": "저장 충돌(디스크 유지): {{detail}}",
   "quiet_md.save_status.failed": "저장 실패: {{detail}}",
+  "quiet_md.switching_library": "라이브러리 전환 중…",
   "quiet_md.title": "Quiet Notes",
   "recycle_bin.already_moved": "이미 보관함에 있습니다",
   "recycle_bin.delete.busy": "이 대화를 영구 삭제하기 전에 생성을 중지하세요.",

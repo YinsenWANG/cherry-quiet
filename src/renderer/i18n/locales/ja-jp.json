@@ -4001,6 +4001,7 @@
   "quiet_md.load_failed": "ライブラリの読み込みに失敗しました: {{detail}}",
   "quiet_md.save_status.conflict": "保存の競合（ディスク内容を保持）: {{detail}}",
   "quiet_md.save_status.failed": "保存に失敗しました: {{detail}}",
+  "quiet_md.switching_library": "ライブラリを切り替えています…",
   "quiet_md.title": "Quiet Notes",
   "recycle_bin.already_moved": "すでにアーカイブにあります",
   "recycle_bin.delete.busy": "この会話を完全に削除する前に、生成を停止してください。",

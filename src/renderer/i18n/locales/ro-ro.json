@@ -4005,6 +4005,7 @@
   "quiet_md.load_failed": "Nu s-a putut încărca biblioteca: {{detail}}",
   "quiet_md.save_status.conflict": "Conflict la salvare (discul a fost păstrat): {{detail}}",
   "quiet_md.save_status.failed": "Salvare eșuată: {{detail}}",
+  "quiet_md.switching_library": "Se schimbă biblioteca…",
   "quiet_md.title": "Quiet Notes",
   "recycle_bin.already_moved": "Se află deja în arhivă",
   "recycle_bin.delete.busy": "Oprește generarea înainte de a șterge definitiv această conversație.",

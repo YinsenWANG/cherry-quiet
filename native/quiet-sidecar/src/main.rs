@@ -201,6 +201,22 @@ impl SidecarError {
         }
     }
 
+    pub(crate) fn permission_denied(msg: impl Into<String>) -> Self {
+        Self {
+            code: "PERMISSION_DENIED",
+            message: msg.into(),
+            op_id: None,
+        }
+    }
+
+    pub(crate) fn library_busy(msg: impl Into<String>) -> Self {
+        Self {
+            code: "LIBRARY_BUSY",
+            message: msg.into(),
+            op_id: None,
+        }
+    }
+
     pub(crate) fn write_verify_failed(msg: impl Into<String>) -> Self {
         Self {
             code: "WRITE_VERIFY_FAILED",
@@ -3465,35 +3481,69 @@ fn dispatch_with_locks(line: &str, locks: &LockManager) -> String {
                         "library directory does not exist: {}",
                         lib_path.display()
                     )))
+                } else if let Err(err) = fs::read_dir(&lib_path) {
+                    if err.kind() == io::ErrorKind::PermissionDenied {
+                        Err(SidecarError::permission_denied(format!(
+                            "library directory is not readable: {} ({err})",
+                            lib_path.display()
+                        )))
+                    } else {
+                        Err(SidecarError::io(format!(
+                            "failed to read library directory {}: {err}",
+                            lib_path.display()
+                        )))
+                    }
                 } else {
                     let lib_locks = locks.library(&lib_path);
-                    let _tree_write = lib_locks
-                        .tree_rw
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner());
-                    match Store::open_for_tools(lib_path.clone()) {
-                        Ok(mut store) => {
-                            let _ = store.list();
-                            Ok(OkResponse {
-                                ok: true,
-                                id: String::new(),
-                                path: lib_path.to_string_lossy().into_owned(),
-                                rel: None,
-                                sha256: String::new(),
-                                op_id: None,
-                                replayed: None,
-                                recovered: None,
-                                title: None,
-                                kind: None,
-                                body: None,
-                                rewritten_docs: None,
-                                trashed: None,
-                                asset: AssetResultFields::default(),
-                                duplicate: DuplicateResultFields::default(),
-                                import: Default::default(),
-                            })
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    let mut tree_write_guard = None;
+                    loop {
+                        match lib_locks.tree_rw.try_write() {
+                            Ok(guard) => {
+                                tree_write_guard = Some(guard);
+                                break;
+                            }
+                            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                                tree_write_guard = Some(poisoned.into_inner());
+                                break;
+                            }
+                            Err(std::sync::TryLockError::WouldBlock) => {
+                                if std::time::Instant::now() >= deadline {
+                                    break;
+                                }
+                                thread::sleep(std::time::Duration::from_millis(10));
+                            }
                         }
-                        Err(e) => Err(SidecarError::from_store_error(e, "open library")),
+                    }
+                    match tree_write_guard {
+                        None => Err(SidecarError::library_busy(format!(
+                            "timed out waiting for exclusive lock on library {}",
+                            lib_path.display()
+                        ))),
+                        Some(_tree_write) => match Store::open_for_tools(lib_path.clone()) {
+                            Ok(mut store) => {
+                                let _ = store.list();
+                                Ok(OkResponse {
+                                    ok: true,
+                                    id: String::new(),
+                                    path: lib_path.to_string_lossy().into_owned(),
+                                    rel: None,
+                                    sha256: String::new(),
+                                    op_id: None,
+                                    replayed: None,
+                                    recovered: None,
+                                    title: None,
+                                    kind: None,
+                                    body: None,
+                                    rewritten_docs: None,
+                                    trashed: None,
+                                    asset: AssetResultFields::default(),
+                                    duplicate: DuplicateResultFields::default(),
+                                    import: Default::default(),
+                                })
+                            }
+                            Err(e) => Err(SidecarError::from_store_error(e, "open library")),
+                        },
                     }
                 }
             }
@@ -6215,5 +6265,30 @@ mod tests {
         assert_eq!(sha256_hex(&fs::read(&shm_path).unwrap()), sha_shm_before);
 
         let _ = fs::remove_dir_all(&lib);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_library_rejects_unreadable_directory_with_permission_denied() {
+        use std::os::unix::fs::PermissionsExt;
+        let lib = temp_lib("unreadable-init");
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let mut recovered = HashSet::new();
+        let res: serde_json::Value = serde_json::from_str(&dispatch(
+            &serde_json::json!({
+                "op": "init_library",
+                "library": lib
+            })
+            .to_string(),
+            &mut recovered,
+        ))
+        .unwrap();
+
+        let _ = fs::set_permissions(&lib, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&lib);
+
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["code"], "PERMISSION_DENIED");
     }
 }

@@ -819,4 +819,19 @@ process.on('SIGTERM', () => {
     expect(saved.sha256).not.toBe(created.sha256)
     expect(fs.readFileSync(saved.path, 'utf8')).toContain('V2 after crash')
   })
+
+  it('rejects unreadable library in initLibrary with PERMISSION_DENIED', async () => {
+    const unreadable = makeTempDir('quiet-sidecar-unreadable-')
+    fs.chmodSync(unreadable, 0o000)
+    const client = new QuietSidecarClient({ binaryPath: REAL_SIDECAR_BIN })
+    clients.push(client)
+    try {
+      await client.start()
+      await expect(client.initLibrary(unreadable, 5_000)).rejects.toMatchObject({
+        code: 'PERMISSION_DENIED'
+      })
+    } finally {
+      fs.chmodSync(unreadable, 0o755)
+    }
+  })
 })

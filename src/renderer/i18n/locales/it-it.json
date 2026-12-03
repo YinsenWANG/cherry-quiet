@@ -4001,6 +4001,7 @@
   "quiet_md.load_failed": "Impossibile caricare la libreria: {{detail}}",
   "quiet_md.save_status.conflict": "Conflitto di salvataggio (disco mantenuto): {{detail}}",
   "quiet_md.save_status.failed": "Salvataggio non riuscito: {{detail}}",
+  "quiet_md.switching_library": "Cambio libreria in corso…",
   "quiet_md.title": "Quiet Notes",
   "recycle_bin.already_moved": "Già nell'archivio",
   "recycle_bin.delete.busy": "Interrompi la generazione prima di eliminare definitivamente questa conversazione.",

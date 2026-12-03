@@ -1,4 +1,4 @@
-import { AlertTriangle, X } from 'lucide-react'
+import { AlertTriangle, Loader2, X } from 'lucide-react'
 import { type FC, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -10,6 +10,8 @@ import { IpcError } from '@shared/ipc/errors/IpcError'
 const logger = loggerService.withContext('QuietMdPage')
 
 export const QUIET_IFRAME_ORIGIN = 'cherry-quiet://app'
+const SWITCH_SET_LIBRARY_TIMEOUT_MS = 12_000
+const SWITCH_IFRAME_LOAD_TIMEOUT_MS = 15_000
 
 type SaveState = 'idle' | 'saving' | 'saved' | 'failed'
 
@@ -126,6 +128,18 @@ interface IframeReadyMessage {
   library?: string
 }
 
+interface IframeLibraryLoadedMessage {
+  kind: 'library_loaded'
+  library?: string
+  fileCount?: number
+}
+
+interface IframeLibraryLoadFailedMessage {
+  kind: 'library_load_failed'
+  library?: string
+  error?: string
+}
+
 interface IframeSaveStatusMessage {
   kind: 'save_status'
   status: string
@@ -146,7 +160,25 @@ type IframeMessage =
   | IframePickFoldersMessage
   | IframePickImportMessage
   | IframeReadyMessage
+  | IframeLibraryLoadedMessage
+  | IframeLibraryLoadFailedMessage
   | IframeSaveStatusMessage
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new IpcError('SIDECAR_TIMEOUT', message)), timeoutMs)
+    promise.then(
+      (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (err: unknown) => {
+        clearTimeout(timer)
+        reject(err)
+      }
+    )
+  })
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
@@ -176,10 +208,16 @@ const QuietMdPage: FC = () => {
   const pickingFoldersRef = useRef(false)
   const importingRef = useRef(false)
   const pickingAssetRef = useRef(false)
+  const pendingSwitchRef = useRef<{
+    previousLibrary: string
+    targetLibrary: string
+    timer: ReturnType<typeof setTimeout>
+  } | null>(null)
 
   const [libraryPath, setLibraryPath] = useState<string | null>(null)
   const [sidecarPid, setSidecarPid] = useState<number | null>(null)
   const [iframeRev, setIframeRev] = useState(0)
+  const [switchingLibrary, setSwitchingLibrary] = useState(false)
   const [saveUi, setSaveUi] = useState<SaveUiState>({ state: 'idle' })
   const [conflict, setConflict] = useState<ConflictState | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -254,6 +292,47 @@ const QuietMdPage: FC = () => {
   }, [])
 
   useEffect(() => {
+    const clearPendingSwitch = (): void => {
+      const pending = pendingSwitchRef.current
+      if (pending) {
+        clearTimeout(pending.timer)
+        pendingSwitchRef.current = null
+      }
+      setSwitchingLibrary(false)
+    }
+
+    const rollbackPendingSwitch = (reason: string): void => {
+      const pending = pendingSwitchRef.current
+      if (!pending) {
+        setSwitchingLibrary(false)
+        setLoadError(reason)
+        return
+      }
+      clearTimeout(pending.timer)
+      pendingSwitchRef.current = null
+      const { previousLibrary, targetLibrary } = pending
+      logger.warn('Rolling back Quiet library switch after load failure or timeout', {
+        previousLibrary,
+        targetLibrary,
+        reason
+      })
+      void ipcApi
+        .request('quiet_md.set_library', { libraryPath: previousLibrary })
+        .catch((rollbackErr: unknown) => {
+          logger.error('Failed to roll back Quiet sidecar library path', {
+            previousLibrary,
+            error: rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)
+          })
+        })
+        .finally(() => {
+          libraryPathRef.current = previousLibrary
+          setLibraryPath(previousLibrary)
+          setIframeRev((r) => r + 1)
+          setSwitchingLibrary(false)
+          setLoadError(reason)
+        })
+    }
+
     const handleMessage = (event: MessageEvent): void => {
       if (event.origin !== QUIET_IFRAME_ORIGIN) return
       const iframeWindow = iframeRef.current?.contentWindow
@@ -272,10 +351,27 @@ const QuietMdPage: FC = () => {
         return
       }
 
+      if (msg.kind === 'library_loaded') {
+        clearPendingSwitch()
+        setLoadError(null)
+        return
+      }
+
+      if (msg.kind === 'library_load_failed') {
+        const detail = typeof msg.error === 'string' && msg.error.trim() ? msg.error.trim() : 'Failed to load library'
+        if (pendingSwitchRef.current) {
+          rollbackPendingSwitch(detail)
+        } else {
+          setSwitchingLibrary(false)
+          setLoadError(detail)
+        }
+        return
+      }
+
       if (msg.kind === 'pick_folders') {
         if (typeof msg.reqId !== 'string') return
         const reqId = msg.reqId
-        if (pickingFoldersRef.current) {
+        if (pickingFoldersRef.current || pendingSwitchRef.current) {
           iframeWindow.postMessage(
             { kind: 'pick_folders_result', reqId, canceled: true, paths: [], switched: false },
             QUIET_IFRAME_ORIGIN
@@ -284,9 +380,10 @@ const QuietMdPage: FC = () => {
         }
         pickingFoldersRef.current = true
         void (async () => {
+          const previousLibrary = libraryPathRef.current
           try {
             const picked = await ipcApi.request('quiet_md.pick_folders', {
-              ...(libraryPathRef.current ? { defaultPath: libraryPathRef.current } : {})
+              ...(previousLibrary ? { defaultPath: previousLibrary } : {})
             })
             if (picked.canceled || picked.paths.length === 0) {
               iframeRef.current?.contentWindow?.postMessage(
@@ -296,7 +393,13 @@ const QuietMdPage: FC = () => {
               return
             }
             const nextDir = picked.paths[0]
-            const switched = await ipcApi.request('quiet_md.set_library', { libraryPath: nextDir })
+            setSwitchingLibrary(true)
+            setLoadError(null)
+            const switched = await withTimeout(
+              ipcApi.request('quiet_md.set_library', { libraryPath: nextDir }),
+              SWITCH_SET_LIBRARY_TIMEOUT_MS,
+              `Switching library timed out after ${SWITCH_SET_LIBRARY_TIMEOUT_MS}ms`
+            )
             libraryPathRef.current = switched.libraryPath
             setLoadError(null)
             setConflict(null)
@@ -311,11 +414,24 @@ const QuietMdPage: FC = () => {
               },
               QUIET_IFRAME_ORIGIN
             )
+            if (previousLibrary && previousLibrary !== switched.libraryPath) {
+              const timer = setTimeout(() => {
+                rollbackPendingSwitch(`Loading switched library timed out after ${SWITCH_IFRAME_LOAD_TIMEOUT_MS}ms`)
+              }, SWITCH_IFRAME_LOAD_TIMEOUT_MS)
+              pendingSwitchRef.current = {
+                previousLibrary,
+                targetLibrary: switched.libraryPath,
+                timer
+              }
+            } else {
+              setSwitchingLibrary(false)
+            }
             setLibraryPath(switched.libraryPath)
             setIframeRev((r) => r + 1)
           } catch (error: unknown) {
             const message = error instanceof Error ? error.message : String(error)
             logger.error('Failed to pick or switch Quiet library folder', { error: message })
+            setSwitchingLibrary(false)
             setLoadError(message)
             iframeRef.current?.contentWindow?.postMessage(
               { kind: 'pick_folders_result', reqId, canceled: true, paths: [], switched: false },
@@ -815,6 +931,24 @@ const QuietMdPage: FC = () => {
       const expectedSha256 =
         typeof msg.expectedSha === 'string' && msg.expectedSha.trim().length > 0 ? msg.expectedSha.trim() : undefined
       const library = libraryPathRef.current
+      if (typeof msg.library === 'string' && msg.library.trim().length > 0 && msg.library.trim() !== library) {
+        logger.warn('Dropped stale save message from previous Quiet library', {
+          docId,
+          msgLibrary: msg.library,
+          activeLibrary: library
+        })
+        iframeWindow.postMessage(
+          {
+            kind: 'save_result',
+            reqId,
+            ok: false,
+            code: 'LIBRARY_SWITCHED',
+            error: 'Library switched before save completed'
+          },
+          QUIET_IFRAME_ORIGIN
+        )
+        return
+      }
       const opId = `cherry-save-${Date.now()}-${++opSeqRef.current}`
 
       setSaveUi({ state: 'saving' })
@@ -887,6 +1021,10 @@ const QuietMdPage: FC = () => {
     window.addEventListener('message', handleMessage)
     return () => {
       window.removeEventListener('message', handleMessage)
+      if (pendingSwitchRef.current) {
+        clearTimeout(pendingSwitchRef.current.timer)
+        pendingSwitchRef.current = null
+      }
     }
   }, [])
 
@@ -1031,6 +1169,7 @@ const QuietMdPage: FC = () => {
       data-save-sha={saveUi.sha256 ?? ''}
       data-save-status={saveUi.state}
       data-sidecar-pid={sidecarPid ?? ''}
+      data-switching={switchingLibrary ? 'true' : 'false'}
       data-ui="quiet-md.view">
       {conflict && (
         <div
@@ -1099,6 +1238,18 @@ const QuietMdPage: FC = () => {
           src={buildIframeSrc(libraryPath, iframeRev)}
           title={t('quiet_md.title')}
         />
+      )}
+      {switchingLibrary && (
+        <div
+          aria-live="polite"
+          className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-background/60 backdrop-blur-[1px]"
+          data-ui="quiet-md.switching-indicator"
+          role="status">
+          <div className="flex items-center gap-2 rounded-md border border-border bg-background px-3.5 py-2 text-xs font-medium text-foreground shadow-sm">
+            <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
+            <span>{t('quiet_md.switching_library')}</span>
+          </div>
+        </div>
       )}
       {activeError && (
         <div

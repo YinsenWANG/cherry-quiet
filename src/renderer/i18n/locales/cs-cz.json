@@ -4005,6 +4005,7 @@
   "quiet_md.load_failed": "Nepodařilo se načíst knihovnu: {{detail}}",
   "quiet_md.save_status.conflict": "Konflikt při ukládání (disk zachován): {{detail}}",
   "quiet_md.save_status.failed": "Uložení se nezdařilo: {{detail}}",
+  "quiet_md.switching_library": "Přepínání knihovny…",
   "quiet_md.title": "Quiet Notes",
   "recycle_bin.already_moved": "Již v archivu",
   "recycle_bin.delete.busy": "Před trvalým smazáním této konverzace zastavte generování.",

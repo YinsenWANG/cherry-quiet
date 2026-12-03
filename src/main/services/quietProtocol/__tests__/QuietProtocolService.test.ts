@@ -230,4 +230,72 @@ describe('QuietProtocolService', () => {
     )
     expect(traversalRes.status).toBe(403)
   })
+
+  it('degrades gracefully on symlink cycles, unreadable files, and oversized files without returning 500', async () => {
+    const complexDir = path.join(tempDir, 'complex-degrade-lib')
+    fs.mkdirSync(path.join(complexDir, '子目录'), { recursive: true })
+    fs.mkdirSync(path.join(complexDir, '.assets'), { recursive: true })
+    fs.writeFileSync(path.join(complexDir, '中文笔记.md'), '# 中文笔记\n')
+    fs.writeFileSync(path.join(complexDir, '空文件.md'), '')
+    fs.writeFileSync(path.join(complexDir, '子目录', '嵌套.md'), '# 嵌套\n')
+    fs.symlinkSync(complexDir, path.join(complexDir, '子目录', '循环软链'))
+    fs.symlinkSync('/nonexistent/target', path.join(complexDir, '悬空软链.md'))
+
+    const badFile = path.join(complexDir, '不可读文件.md')
+    fs.writeFileSync(badFile, 'blocked')
+    fs.chmodSync(badFile, 0o000)
+
+    const bigAsset = path.join(complexDir, '.assets', 'huge-media.bin')
+    fs.writeFileSync(bigAsset, Buffer.alloc(9 * 1024 * 1024, 0x61))
+
+    const bigFile = path.join(complexDir, 'huge-root.bin')
+    fs.writeFileSync(bigFile, Buffer.alloc(17 * 1024 * 1024, 0x62))
+
+    try {
+      const res = await handleQuietProtocolRequest(
+        new Request('cherry-quiet://app/live-library.qmdb?t=999'),
+        bundleRoot,
+        complexDir
+      )
+      expect(res.status).toBe(200)
+
+      const buf = Buffer.from(await res.arrayBuffer())
+      const files = new Map<string, Buffer>()
+      let off = 0
+      while (off < buf.length) {
+        const pathLen = buf.readUInt32LE(off)
+        off += 4
+        const rel = buf.subarray(off, off + pathLen).toString('utf8')
+        off += pathLen
+        const dataLen = buf.readUInt32LE(off)
+        off += 4
+        files.set(rel, buf.subarray(off, off + dataLen))
+        off += dataLen
+      }
+
+      expect(files.get('中文笔记.md')?.toString('utf8')).toBe('# 中文笔记\n')
+      expect(files.get('空文件.md')?.byteLength).toBe(0)
+      expect(files.get('子目录/嵌套.md')?.toString('utf8')).toBe('# 嵌套\n')
+      expect(files.has('不可读文件.md')).toBe(false)
+      expect(files.has('huge-root.bin')).toBe(false)
+      expect(files.has('.assets/huge-media.bin')).toBe(false)
+      expect(files.get('.web/lazy')?.toString('utf8')).toContain('.assets/huge-media.bin')
+    } finally {
+      fs.chmodSync(badFile, 0o644)
+    }
+
+    const unreadableRoot = path.join(tempDir, 'unreadable-root')
+    fs.mkdirSync(unreadableRoot, { recursive: true })
+    fs.chmodSync(unreadableRoot, 0o000)
+    try {
+      const rootRes = await handleQuietProtocolRequest(
+        new Request('cherry-quiet://app/live-library.qmdb?t=1000'),
+        bundleRoot,
+        unreadableRoot
+      )
+      expect(rootRes.status).toBe(403)
+    } finally {
+      fs.chmodSync(unreadableRoot, 0o755)
+    }
+  })
 })

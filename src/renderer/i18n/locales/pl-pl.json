@@ -4045,6 +4045,7 @@
   "quiet_md.load_failed": "Nie udało się załadować biblioteki: {{detail}}",
   "quiet_md.save_status.conflict": "Konflikt zapisu (zachowano plik na dysku): {{detail}}",
   "quiet_md.save_status.failed": "Zapis nie powiódł się: {{detail}}",
+  "quiet_md.switching_library": "Przełączanie biblioteki…",
   "quiet_md.title": "Quiet Notes",
   "recycle_bin.already_moved": "Już w archiwum",
   "recycle_bin.delete.busy": "Zatrzymaj generowanie przed trwałym usunięciem tej rozmowy.",

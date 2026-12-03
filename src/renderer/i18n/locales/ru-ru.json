@@ -4045,6 +4045,7 @@
   "quiet_md.load_failed": "Не удалось загрузить библиотеку: {{detail}}",
   "quiet_md.save_status.conflict": "Конфликт сохранения (версия на диске сохранена): {{detail}}",
   "quiet_md.save_status.failed": "Ошибка сохранения: {{detail}}",
+  "quiet_md.switching_library": "Переключение библиотеки…",
   "quiet_md.title": "Quiet Notes",
   "recycle_bin.already_moved": "Уже в архиве",
   "recycle_bin.delete.busy": "Остановите генерацию, прежде чем безвозвратно удалить этот разговор.",

@@ -14,6 +14,30 @@ function toIpcError(error: unknown): never {
   throw error
 }
 
+let activeOpenDialog = false
+
+async function showGuardedOpenDialog(options: Electron.OpenDialogOptions): Promise<{
+  canceled: boolean
+  paths: string[]
+}> {
+  if (activeOpenDialog) {
+    return { canceled: true, paths: [] }
+  }
+  activeOpenDialog = true
+  try {
+    const parentWindow = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
+    const { canceled, filePaths } = parentWindow
+      ? await dialog.showOpenDialog(parentWindow, options)
+      : await dialog.showOpenDialog(options)
+    if (canceled || filePaths.length === 0) {
+      return { canceled: true, paths: [] }
+    }
+    return { canceled: false, paths: filePaths }
+  } finally {
+    activeOpenDialog = false
+  }
+}
+
 export const quietMdHandlers: IpcHandlersFor<typeof quietMdRequestSchemas> = {
   'quiet_md.save_doc': async (input) => {
     try {
@@ -86,22 +110,14 @@ export const quietMdHandlers: IpcHandlersFor<typeof quietMdRequestSchemas> = {
     }
   },
   'quiet_md.pick_folders': async (input) => {
-    const parentWindow = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
     const options: Electron.OpenDialogOptions = {
       title: t('dialog.select_folder'),
       properties: ['openDirectory', 'multiSelections', 'createDirectory'],
       ...(input?.defaultPath ? { defaultPath: input.defaultPath } : {})
     }
-    const { canceled, filePaths } = parentWindow
-      ? await dialog.showOpenDialog(parentWindow, options)
-      : await dialog.showOpenDialog(options)
-    if (canceled || filePaths.length === 0) {
-      return { canceled: true, paths: [] }
-    }
-    return { canceled: false, paths: filePaths }
+    return showGuardedOpenDialog(options)
   },
   'quiet_md.pick_import_paths': async (input) => {
-    const parentWindow = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
     let options: Electron.OpenDialogOptions
     switch (input.kind) {
       case 'markdown':
@@ -144,16 +160,9 @@ export const quietMdHandlers: IpcHandlersFor<typeof quietMdRequestSchemas> = {
     if (input.defaultPath) {
       options.defaultPath = input.defaultPath
     }
-    const { canceled, filePaths } = parentWindow
-      ? await dialog.showOpenDialog(parentWindow, options)
-      : await dialog.showOpenDialog(options)
-    if (canceled || filePaths.length === 0) {
-      return { canceled: true, paths: [] }
-    }
-    return { canceled: false, paths: filePaths }
+    return showGuardedOpenDialog(options)
   },
   'quiet_md.pick_asset_paths': async (input) => {
-    const parentWindow = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
     const options: Electron.OpenDialogOptions =
       input.kind === 'image'
         ? {
@@ -172,13 +181,7 @@ export const quietMdHandlers: IpcHandlersFor<typeof quietMdRequestSchemas> = {
     if (input.defaultPath) {
       options.defaultPath = input.defaultPath
     }
-    const { canceled, filePaths } = parentWindow
-      ? await dialog.showOpenDialog(parentWindow, options)
-      : await dialog.showOpenDialog(options)
-    if (canceled || filePaths.length === 0) {
-      return { canceled: true, paths: [] }
-    }
-    return { canceled: false, paths: filePaths }
+    return showGuardedOpenDialog(options)
   },
   'quiet_md.set_library': async (input) => {
     try {

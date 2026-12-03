@@ -54,6 +54,16 @@ export function writePersistedQuietLibraryDir(stateFilePath: string, libraryPath
   fs.renameSync(tmpPath, stateFilePath)
 }
 
+/** Async atomic persistence for runtime library switches so main thread stays non-blocking. */
+export async function writePersistedQuietLibraryDirAsync(stateFilePath: string, libraryPath: string): Promise<void> {
+  const dir = path.dirname(stateFilePath)
+  await fs.promises.mkdir(dir, { recursive: true })
+  const tmpPath = `${stateFilePath}.${process.pid}.${Date.now()}.tmp`
+  const payload = `${JSON.stringify({ libraryPath: path.resolve(libraryPath) }, null, 2)}\n`
+  await fs.promises.writeFile(tmpPath, payload, 'utf8')
+  await fs.promises.rename(tmpPath, stateFilePath)
+}
+
 /**
  * Resolves the real disk directory backing Quiet.md hosted mode.
  * Precedence: `--quiet-library=<dir>` CLI flag > `CHERRY_QUIET_LIBRARY` env > persisted user selection > `~/Documents/Cherry Quiet`.

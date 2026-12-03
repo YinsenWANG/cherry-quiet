@@ -684,4 +684,76 @@ describe('QuietMdPage hosted bridge and UI', () => {
       expect(nextIframe?.getAttribute('src')).toContain('rev=1')
     })
   })
+
+  it('shows switching progress, rolls back on library_load_failed, and rejects stale cross-library saves', async () => {
+    requestMock.mockImplementation(async (route: string, input?: Record<string, unknown>) => {
+      if (route === 'quiet_md.status') {
+        return makeStatus('/tmp/lib-a')
+      }
+      if (route === 'quiet_md.pick_folders') {
+        return { canceled: false, paths: ['/tmp/lib-b'] }
+      }
+      if (route === 'quiet_md.set_library') {
+        return { libraryPath: String(input?.libraryPath ?? '') }
+      }
+      throw new Error(`Unexpected route ${route}`)
+    })
+
+    const { container } = render(<QuietMdPage />)
+    const initialIframe = await waitFor(() => {
+      const el = container.querySelector('iframe')
+      expect(el).not.toBeNull()
+      return el as HTMLIFrameElement
+    })
+
+    dispatchIframeMessage(initialIframe, QUIET_IFRAME_ORIGIN, {
+      kind: 'pick_folders',
+      reqId: 'wpick-rollback'
+    })
+
+    const switchedIframe = await waitFor(() => {
+      const el = container.querySelector('iframe')
+      expect(el?.getAttribute('src')).toContain(encodeURIComponent('/tmp/lib-b'))
+      return el as HTMLIFrameElement
+    })
+
+    // Switching indicator is visible until the new iframe signals library_loaded or fails
+    expect(container.querySelector('[data-ui="quiet-md.switching-indicator"]')).not.toBeNull()
+
+    // A stale save explicitly tagged with /tmp/lib-a must be rejected instead of writing to /tmp/lib-b
+    const switchedPostSpy = vi.spyOn(switchedIframe.contentWindow as Window, 'postMessage')
+    dispatchIframeMessage(switchedIframe, QUIET_IFRAME_ORIGIN, {
+      kind: 'save',
+      reqId: 'wsave-stale',
+      id: 'doc-a',
+      body: 'stale draft',
+      library: '/tmp/lib-a'
+    })
+    expect(switchedPostSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'save_result',
+        reqId: 'wsave-stale',
+        ok: false,
+        code: 'LIBRARY_SWITCHED'
+      }),
+      QUIET_IFRAME_ORIGIN
+    )
+    expect(requestMock).not.toHaveBeenCalledWith('quiet_md.save_doc', expect.anything())
+
+    // Simulate the switched iframe failing to load live-library.qmdb -> rolls back to /tmp/lib-a
+    dispatchIframeMessage(switchedIframe, QUIET_IFRAME_ORIGIN, {
+      kind: 'library_load_failed',
+      library: '/tmp/lib-b',
+      error: 'live-library.qmdb: HTTP 500'
+    })
+
+    await waitFor(() => {
+      expect(requestMock).toHaveBeenCalledWith('quiet_md.set_library', { libraryPath: '/tmp/lib-a' })
+      expect(container.querySelector('iframe')?.getAttribute('src')).toContain(encodeURIComponent('/tmp/lib-a'))
+      expect(container.querySelector('[data-ui="quiet-md.switching-indicator"]')).toBeNull()
+      expect(container.querySelector('[data-ui="quiet-md.error-notice"]')?.textContent).toContain(
+        'live-library.qmdb: HTTP 500'
+      )
+    })
+  })
 })

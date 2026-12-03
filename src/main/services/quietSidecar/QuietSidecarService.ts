@@ -11,13 +11,14 @@ import {
   ensureQuietLibraryDir,
   readPersistedQuietLibraryDir,
   resolveQuietLibraryDir,
-  writePersistedQuietLibraryDir
+  writePersistedQuietLibraryDirAsync
 } from './libraryPath'
 import { hasQuietSidecarSelftestFlag, runQuietSidecarSelftest } from './runSelftest'
 
 const logger = loggerService.withContext('QuietSidecarService')
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
+export const SWITCH_LIBRARY_TIMEOUT_MS = 10_000
 export const DEFAULT_GRACEFUL_SHUTDOWN_MS = 3_000
 const KILL_ESCALATION_MS = 1_000
 const SIDECAR_PROTOCOL = 'ndjson-v1'
@@ -792,11 +793,14 @@ export class QuietSidecarClient {
     }
   }
 
-  public async initLibrary(library: string): Promise<void> {
-    const response = await this.sendRaw({
-      op: 'init_library',
-      library
-    })
+  public async initLibrary(library: string, timeoutMs = this.requestTimeoutMs): Promise<void> {
+    const response = await this.sendRaw(
+      {
+        op: 'init_library',
+        library
+      },
+      timeoutMs
+    )
     if (!response.ok) {
       throw new QuietSidecarError(response.code, response.error ?? response.code, response.op_id)
     }
@@ -1238,20 +1242,39 @@ export class QuietSidecarService extends BaseService {
     const resolved = path.resolve(trimmed)
     let stat: fs.Stats
     try {
-      stat = fs.statSync(resolved)
+      stat = await fs.promises.stat(resolved)
     } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
       const detail = error instanceof Error ? error.message : String(error)
+      if (code === 'EACCES' || code === 'EPERM') {
+        throw new QuietSidecarError('PERMISSION_DENIED', `Library directory is not accessible: ${detail}`)
+      }
       throw new QuietSidecarError('INVALID_PATH', `Library directory does not exist: ${detail}`)
     }
     if (!stat.isDirectory()) {
       throw new QuietSidecarError('INVALID_PATH', `Library path is not a directory: ${resolved}`)
     }
+    try {
+      await fs.promises.access(resolved, fs.constants.R_OK)
+      await fs.promises.readdir(resolved)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      const detail = error instanceof Error ? error.message : String(error)
+      if (code === 'EACCES' || code === 'EPERM') {
+        throw new QuietSidecarError('PERMISSION_DENIED', `Library directory is not readable: ${detail}`)
+      }
+      throw new QuietSidecarError('IO_ERROR', `Failed to read library directory: ${detail}`)
+    }
 
-    await this.ensureLibraryInitialized(resolved)
+    // Validate and initialize target library via sidecar before mutating activeLibraryPath.
+    if (this.client) {
+      await this.withAutoRespawn((client) => client.initLibrary(resolved, SWITCH_LIBRARY_TIMEOUT_MS))
+    }
+
     this.activeLibraryPath = resolved
     if (this.stateFilePath) {
       try {
-        writePersistedQuietLibraryDir(this.stateFilePath, resolved)
+        await writePersistedQuietLibraryDirAsync(this.stateFilePath, resolved)
       } catch (error) {
         logger.warn('Failed to persist selected Quiet library path', {
           stateFilePath: this.stateFilePath,
